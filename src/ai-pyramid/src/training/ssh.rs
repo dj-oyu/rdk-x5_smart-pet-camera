@@ -1,3 +1,5 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::process::Command;
@@ -110,6 +112,37 @@ pub async fn list_remote_frames(
         frames.len()
     );
     Ok(frames)
+}
+
+/// Fetch sidecar timestamps in one SSH session rather than one per frame.
+pub async fn fetch_remote_timestamps(
+    ssh_host: &str,
+    remote_dir: &str,
+    ssh_key: Option<&str>,
+) -> Result<HashMap<String, f64>, String> {
+    // Only the base64 encoded path is interpolated into the remote shell command.
+    const SCRIPT: &str = r#"import os,sys,json,base64,math
+p=base64.b64decode(sys.argv[1]).decode()
+result={}
+for entry in os.scandir(p):
+ if not entry.name.endswith(".json") or not entry.is_file(): continue
+ try:
+  with open(entry.path) as f: data=json.load(f)
+  ts=data.get("timestamp")
+  if isinstance(ts,(int,float)) and not isinstance(ts,bool) and math.isfinite(ts): result[entry.name]=ts
+ except (OSError,ValueError,TypeError): pass
+print(json.dumps(result,allow_nan=False))"#;
+    let command = format!("python3 -c '{SCRIPT}' {}", STANDARD.encode(remote_dir));
+    let output = Command::new("ssh")
+        .args(ssh_opts(ssh_key))
+        .args([ssh_host, &command])
+        .output()
+        .await
+        .map_err(|e| format!("ssh timestamp scan failed: {e}"))?;
+    if !output.status.success() {
+        return Err("remote timestamp scan failed".to_string());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("timestamp scan parse failed: {e}"))
 }
 
 /// Fetch a single NV12 file via SCP and convert to JPEG using ffmpeg.

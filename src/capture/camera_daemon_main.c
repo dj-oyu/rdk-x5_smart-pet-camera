@@ -1,16 +1,4 @@
-/*
- * camera_daemon_main.c - Unified Camera Daemon
- *
- * Single process managing both DAY and NIGHT camera pipelines
- * with an integrated brightness-based switcher thread.
- *
- * Architecture:
- *   - 2 camera pipelines (DAY=0, NIGHT=1) running at 30fps
- *   - Switcher thread reads ISP brightness directly (no SHM)
- *   - Active camera index is a shared variable (no CameraControl SHM)
- *   - Each pipeline maintains its own frame_number counter
- *   - Only 2 SHMs: yolo_zc (detector) + h265_zc (Go streaming)
- */
+/* Camera daemon entry point and day/night switch polling. */
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -19,6 +7,7 @@
 #include "logger.h"
 #include "switch_signal.h"
 #include "tcp_relay.h"
+#include <errno.h>
 #include <getopt.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -34,26 +23,26 @@
 #define DEFAULT_OUTPUT_WIDTH  1280
 #define DEFAULT_OUTPUT_HEIGHT 720
 
-// Shared state (no SHM needed — same process)
-static volatile bool g_running = true;
-static _Atomic int g_active_camera = 0; // 0=DAY, 1=NIGHT; switcher writes, pipelines read
+enum { CAMERA_COUNT = 2, DUAL_CAMERA = -1, NIGHT_RELAY_PORT = 9265 };
 
-// Pipelines
-static camera_pipeline_t g_pipelines[2];
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "Signal handler needs a lock-free stop flag");
+static atomic_bool g_running = true;
+static atomic_int g_active_camera = CAMERA_MODE_DAY;
+static camera_pipeline_t g_pipelines[CAMERA_COUNT];
 
 static void signal_handler(int signum) {
     (void)signum;
-    g_running = false;
+    atomic_store_explicit(&g_running, false, memory_order_relaxed);
 }
 
-// Pipeline thread wrapper
-typedef struct {
-    camera_pipeline_t* pipeline;
-    volatile bool* running;
-} pipeline_run_arg_t;
+static void wake_pipeline(camera_pipeline_t* pipeline) {
+    pthread_mutex_lock(&pipeline->switch_mutex);
+    pthread_cond_signal(&pipeline->switch_cond);
+    pthread_mutex_unlock(&pipeline->switch_mutex);
+}
+
 static void* pipeline_thread_fn(void* arg) {
-    pipeline_run_arg_t* a = (pipeline_run_arg_t*)arg;
-    pipeline_run(a->pipeline, a->running);
+    pipeline_run(arg, &g_running);
     return NULL;
 }
 
@@ -63,6 +52,27 @@ typedef struct {
     int poll_interval_day_ms;
     int poll_interval_night_ms;
 } switcher_thread_ctx_t;
+
+static const char* apply_switch_decision(CameraSwitchController* switcher, double value) {
+    CameraSwitchDecision decision =
+        camera_switcher_record_brightness(switcher, CAMERA_MODE_DAY, value);
+    if (decision == CAMERA_SWITCH_DECISION_NONE) {
+        return NULL;
+    }
+
+    const bool to_night = decision == CAMERA_SWITCH_DECISION_TO_NIGHT;
+    const CameraMode target = to_night ? CAMERA_MODE_NIGHT : CAMERA_MODE_DAY;
+    if (atomic_load_explicit(&g_active_camera, memory_order_relaxed) == (int)target) {
+        return NULL;
+    }
+
+    atomic_store_explicit(&g_active_camera, target, memory_order_relaxed);
+    wake_pipeline(&g_pipelines[target]);
+    camera_switcher_notify_active_camera(switcher, target, to_night ? "auto-night" : "auto-day");
+    LOG_INFO("Switcher", "Switch: %s (signal=%.1f)", to_night ? "DAY -> NIGHT" : "NIGHT -> DAY",
+             value);
+    return to_night ? "switch-to-night" : "switch-to-day";
+}
 
 static void* switcher_thread(void* arg) {
     switcher_thread_ctx_t* ctx = (switcher_thread_ctx_t*)arg;
@@ -82,46 +92,16 @@ static void* switcher_thread(void* arg) {
         }
 
         if (sample.valid) {
-            const char* probe_event = NULL;
-            CameraSwitchDecision decision =
-                camera_switcher_record_brightness(&ctx->switcher, CAMERA_MODE_DAY, sample.value);
-
-            if (decision == CAMERA_SWITCH_DECISION_TO_NIGHT) {
-                int prev = g_active_camera;
-                g_active_camera = 1;
-                if (prev != 1) {
-                    camera_switcher_notify_active_camera(&ctx->switcher, CAMERA_MODE_NIGHT,
-                                                         "auto-night");
-                    LOG_INFO("Switcher", "Switch: DAY -> NIGHT (signal=%.1f)", sample.value);
-                    probe_event = "switch-to-night";
-                    // Wake inactive pipeline threads immediately
-                    pthread_cond_broadcast(&g_pipelines[0].switch_cond);
-                    pthread_cond_broadcast(&g_pipelines[1].switch_cond);
-                }
-            } else if (decision == CAMERA_SWITCH_DECISION_TO_DAY) {
-                int prev = g_active_camera;
-                g_active_camera = 0;
-                if (prev != 0) {
-                    camera_switcher_notify_active_camera(&ctx->switcher, CAMERA_MODE_DAY,
-                                                         "auto-day");
-                    LOG_INFO("Switcher", "Switch: NIGHT -> DAY (signal=%.1f)", sample.value);
-                    probe_event = "switch-to-day";
-                    // Wake inactive pipeline threads immediately
-                    pthread_cond_broadcast(&g_pipelines[0].switch_cond);
-                    pthread_cond_broadcast(&g_pipelines[1].switch_cond);
-                }
-            }
-
-            // Probe log: verification data for the switch-signal redesign
-            const bool night_active = (g_active_camera == 1);
+            const char* probe_event = apply_switch_decision(&ctx->switcher, sample.value);
+            const int active = atomic_load_explicit(&g_active_camera, memory_order_relaxed);
+            const bool night_active = active == CAMERA_MODE_NIGHT;
             struct timespec probe_now;
             clock_gettime(CLOCK_MONOTONIC, &probe_now);
             const int64_t probe_now_ms =
                 (int64_t)probe_now.tv_sec * 1000 + probe_now.tv_nsec / 1000000;
             if (switch_signal_probe_should_log(&probe_throttle, sample.value, night_active,
                                                probe_event, probe_now_ms)) {
-                switch_signal_probe_log(&sample, g_active_camera,
-                                        probe_event ? probe_event : "poll");
+                switch_signal_probe_log(&sample, active, probe_event ? probe_event : "poll");
                 switch_signal_probe_mark(&probe_throttle, sample.value, probe_now_ms);
             }
         }
@@ -135,26 +115,19 @@ static void* switcher_thread(void* arg) {
     return NULL;
 }
 
-int main(int argc, char* argv[]) {
-    int output_width = DEFAULT_OUTPUT_WIDTH;
-    int output_height = DEFAULT_OUTPUT_HEIGHT;
-    int fps = DEFAULT_FPS;
-    int bitrate = DEFAULT_BITRATE;
-    log_level_t log_level = LOG_LEVEL_INFO;
-    int single_camera = -1; // -1 = dual, 0 = day only, 1 = night only
+typedef struct {
+    int output_width;
+    int output_height;
+    int fps;
+    int bitrate;
+    int single_camera;
+    log_level_t log_level;
+    CameraSwitchConfig switch_config;
+} daemon_config_t;
 
-    // Day/night switch tuning (overridable for threshold calibration).
-    // Thresholds are in gain-normalized luminance L (see switch_signal.h),
-    // designed from probe-log analysis 2026-06-10..13: true darkness L<15,
-    // dimmest usable daylight L>90; dark-object dips bottom out at L~260.
-    CameraSwitchConfig switch_cfg = {
-        .day_to_night_threshold = 40.0,
-        .night_to_day_threshold = 80.0,
-        .day_to_night_hold_seconds = 0.5, // short on purpose: minimize dark frames at dusk
-        .night_to_day_hold_seconds = 3.0,
-        .warmup_frames = 15,
-    };
+typedef enum { PARSE_OK, PARSE_HELP, PARSE_INVALID } parse_result_t;
 
+static parse_result_t parse_options(int argc, char* argv[], daemon_config_t* cfg) {
     enum {
         OPT_DAY_NIGHT_THRESHOLD = 1000,
         OPT_NIGHT_DAY_THRESHOLD,
@@ -180,34 +153,42 @@ int main(int argc, char* argv[]) {
     while ((opt = getopt_long(argc, argv, "W:H:f:b:C:vh", long_options, NULL)) != -1) {
         switch (opt) {
         case OPT_DAY_NIGHT_THRESHOLD:
-            switch_cfg.day_to_night_threshold = atof(optarg);
+            cfg->switch_config.day_to_night_threshold = atof(optarg);
             break;
         case OPT_NIGHT_DAY_THRESHOLD:
-            switch_cfg.night_to_day_threshold = atof(optarg);
+            cfg->switch_config.night_to_day_threshold = atof(optarg);
             break;
         case OPT_DAY_NIGHT_HOLD:
-            switch_cfg.day_to_night_hold_seconds = atof(optarg);
+            cfg->switch_config.day_to_night_hold_seconds = atof(optarg);
             break;
         case OPT_NIGHT_DAY_HOLD:
-            switch_cfg.night_to_day_hold_seconds = atof(optarg);
+            cfg->switch_config.night_to_day_hold_seconds = atof(optarg);
             break;
         case 'W':
-            output_width = atoi(optarg);
+            cfg->output_width = atoi(optarg);
             break;
         case 'H':
-            output_height = atoi(optarg);
+            cfg->output_height = atoi(optarg);
             break;
         case 'f':
-            fps = atoi(optarg);
+            cfg->fps = atoi(optarg);
             break;
         case 'b':
-            bitrate = atoi(optarg);
+            cfg->bitrate = atoi(optarg);
             break;
-        case 'C':
-            single_camera = atoi(optarg);
+        case 'C': {
+            char* end;
+            const long camera = strtol(optarg, &end, 10);
+            if (end == optarg || *end != '\0' || camera < DUAL_CAMERA || camera >= CAMERA_COUNT) {
+                fprintf(stderr, "Invalid camera index: %s (use 0 for day or 1 for night)\n",
+                        optarg);
+                return PARSE_INVALID;
+            }
+            cfg->single_camera = (int)camera;
             break;
+        }
         case 'v':
-            log_level = LOG_LEVEL_DEBUG;
+            cfg->log_level = LOG_LEVEL_DEBUG;
             break;
         case 'h':
             printf("Usage: %s [-W width] [-H height] [-f fps] [-b bitrate] [-C camera] [-v]\n",
@@ -217,144 +198,147 @@ int main(int argc, char* argv[]) {
             printf("  --night-day-threshold V  Switch signal above V goes DAY (default 80)\n");
             printf("  --day-night-hold S       Hold seconds before DAY->NIGHT (default 0.5)\n");
             printf("  --night-day-hold S       Hold seconds before NIGHT->DAY (default 3.0)\n");
-            return 0;
+            return PARSE_HELP;
         default:
-            return 1;
+            return PARSE_INVALID;
         }
     }
 
-    log_init(log_level, stdout, 0);
-    LOG_INFO("Main", "Unified Camera Daemon Starting");
+    return PARSE_OK;
+}
 
-    struct sigaction sa = {0};
-    sa.sa_handler = signal_handler;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+static int run_daemon(const daemon_config_t* cfg) {
+    const int first = cfg->single_camera == DUAL_CAMERA ? CAMERA_MODE_DAY : cfg->single_camera;
+    const int end = cfg->single_camera == DUAL_CAMERA ? CAMERA_COUNT : first + 1;
+    atomic_store_explicit(&g_active_camera, first, memory_order_relaxed);
 
-    // Create detection SHM (needed by detector)
     shm_unlink(SHM_NAME_DETECTIONS);
     LatestDetectionResult* detection_shm = shm_detection_create();
     if (!detection_shm) {
         LOG_ERROR("Main", "Failed to create detection SHM");
-        return 1;
+        return EXIT_FAILURE;
     }
 
-    // Create pipelines
-    const int num_cameras = (single_camera >= 0) ? 1 : 2;
-    int camera_indices[2] = {0, 1};
-    if (single_camera >= 0) {
-        camera_indices[0] = single_camera;
-    }
+    int created = first;
+    int started = first;
+    int running = first;
+    int result = EXIT_FAILURE;
+    pthread_t pipeline_tids[CAMERA_COUNT];
+    pthread_t switcher_tid;
+    bool switcher_running = false;
+    switcher_thread_ctx_t switcher = {.poll_interval_day_ms = 250, .poll_interval_night_ms = 5000};
+    TcpRelay* relay = NULL;
 
-    bool any_failed = false;
-    for (int i = 0; i < num_cameras; i++) {
-        int cam = camera_indices[i];
-        LOG_INFO("Main", "Creating pipeline for camera %d (%dx%d@%dfps)", cam, output_width,
-                 output_height, fps);
-
-        int ret = pipeline_create(&g_pipelines[cam], cam, 1920, 1080, // sensor
-                                  output_width, output_height, fps, bitrate, &g_active_camera);
+    for (int cam = first; cam < end; cam++) {
+        camera_pipeline_t* pipeline = &g_pipelines[cam];
+        int ret = pipeline_create(pipeline, cam, 1920, 1080, cfg->output_width, cfg->output_height,
+                                  cfg->fps, cfg->bitrate, &g_active_camera);
         if (ret != 0) {
             LOG_ERROR("Main", "Failed to create pipeline for camera %d: %d", cam, ret);
-            any_failed = true;
-            continue;
+            goto cleanup;
         }
-
-        ret = pipeline_start(&g_pipelines[cam]);
+        created++;
+        if (cam == CAMERA_MODE_NIGHT) {
+            relay = tcp_relay_create(NIGHT_RELAY_PORT);
+            pipeline->encoder_thread.tcp_relay = relay;
+        }
+        ret = pipeline_start(pipeline);
         if (ret != 0) {
             LOG_ERROR("Main", "Failed to start pipeline for camera %d: %d", cam, ret);
-            pipeline_destroy(&g_pipelines[cam]);
-            any_failed = true;
-            continue;
+            goto cleanup;
         }
+        started++;
     }
 
-    // In dual-camera mode, all pipelines must succeed.
-    // Exit so systemd (Restart=on-failure) retries — VIO init failures are often transient.
-    if (any_failed && single_camera < 0) {
-        LOG_ERROR("Main", "One or more pipelines failed in dual-camera mode, exiting for restart");
-        for (int i = 0; i < num_cameras; i++) {
-            pipeline_stop(&g_pipelines[camera_indices[i]]);
-            pipeline_destroy(&g_pipelines[camera_indices[i]]);
-        }
-        shm_detection_destroy(detection_shm);
-        return 1;
-    }
-
-    // TCP relay for night-assist: stream NIGHT camera H.265 to ai-pyramid (port 9265)
-    // Only when NIGHT camera (index 1) pipeline is active
-    TcpRelay* relay = NULL;
-    if (single_camera < 0 || single_camera == 1) {
-        relay = tcp_relay_create(9265);
-        if (relay) {
-            g_pipelines[1].encoder_thread.tcp_relay = relay;
-            LOG_INFO("Main", "TCP relay enabled on port 9265");
-        }
-    }
-
-    // Start switcher thread (only in dual camera mode)
-    pthread_t switcher_tid = 0;
-    switcher_thread_ctx_t switcher_ctx = {0};
-    if (num_cameras == 2) {
-        camera_switcher_init(&switcher_ctx.switcher, &switch_cfg);
+    if (cfg->single_camera == DUAL_CAMERA) {
+        const CameraSwitchConfig* switch_cfg = &cfg->switch_config;
+        camera_switcher_init(&switcher.switcher, switch_cfg);
+        camera_switcher_notify_active_camera(&switcher.switcher, CAMERA_MODE_DAY, "init");
         LOG_INFO("Main", "Switch config: thresholds %.1f/%.1f, holds %.1fs/%.1fs",
-                 switch_cfg.day_to_night_threshold, switch_cfg.night_to_day_threshold,
-                 switch_cfg.day_to_night_hold_seconds, switch_cfg.night_to_day_hold_seconds);
-        switcher_ctx.poll_interval_day_ms = 250;
-        switcher_ctx.poll_interval_night_ms = 5000;
+                 switch_cfg->day_to_night_threshold, switch_cfg->night_to_day_threshold,
+                 switch_cfg->day_to_night_hold_seconds, switch_cfg->night_to_day_hold_seconds);
 
-        // Initial state: DAY active
-        g_active_camera = 0;
-        camera_switcher_notify_active_camera(&switcher_ctx.switcher, CAMERA_MODE_DAY, "init");
-
-        pthread_create(&switcher_tid, NULL, switcher_thread, &switcher_ctx);
-        LOG_INFO("Main", "Switcher thread started (dual camera mode)");
+        int ret = pthread_create(&switcher_tid, NULL, switcher_thread, &switcher);
+        if (ret != 0) {
+            camera_switcher_destroy(&switcher.switcher);
+            LOG_ERROR("Main", "Failed to start switcher thread: %s", strerror(ret));
+            goto cleanup;
+        }
+        switcher_running = true;
     } else {
-        g_active_camera = camera_indices[0];
-        LOG_INFO("Main", "Single camera mode: camera %d", g_active_camera);
+        LOG_INFO("Main", "Single camera mode: camera %d", first);
     }
 
-    // Run pipelines (each in current thread context, checking active state)
-    // Both pipelines run their capture loops, but only active one encodes
-    // We use pipeline_run which checks write_active internally
-
-    // Run pipelines in threads
-    pthread_t pipeline_tids[2] = {0};
-    pipeline_run_arg_t pipeline_args[2] = {0};
-
-    for (int i = 0; i < num_cameras; i++) {
-        int cam = camera_indices[i];
-        pipeline_args[i].pipeline = &g_pipelines[cam];
-        pipeline_args[i].running = &g_running;
-        pthread_create(&pipeline_tids[i], NULL, pipeline_thread_fn, &pipeline_args[i]);
-        LOG_INFO("Main", "Pipeline thread started for camera %d", cam);
+    for (; running < end; running++) {
+        int ret = pthread_create(&pipeline_tids[running], NULL, pipeline_thread_fn,
+                                 &g_pipelines[running]);
+        if (ret != 0) {
+            LOG_ERROR("Main", "Failed to start capture thread for camera %d: %s", running,
+                      strerror(ret));
+            goto cleanup;
+        }
     }
 
-    // Wait for all pipeline threads
-    for (int i = 0; i < num_cameras; i++) {
-        pthread_join(pipeline_tids[i], NULL);
+    for (int cam = first; cam < running; cam++) {
+        pthread_join(pipeline_tids[cam], NULL);
     }
+    running = first;
+    result = EXIT_SUCCESS;
 
-    // Cleanup
-    g_running = false;
-
-    if (switcher_tid) {
+cleanup:
+    atomic_store_explicit(&g_running, false, memory_order_relaxed);
+    for (int cam = first; cam < running; cam++) {
+        wake_pipeline(&g_pipelines[cam]);
+        pthread_join(pipeline_tids[cam], NULL);
+    }
+    if (switcher_running) {
         pthread_join(switcher_tid, NULL);
-        camera_switcher_destroy(&switcher_ctx.switcher);
+        camera_switcher_destroy(&switcher.switcher);
     }
-
-    if (relay) {
-        tcp_relay_destroy(relay);
-        g_pipelines[1].encoder_thread.tcp_relay = NULL;
-    }
-
-    for (int i = 0; i < num_cameras; i++) {
-        int cam = camera_indices[i];
+    for (int cam = first; cam < started; cam++) {
         pipeline_stop(&g_pipelines[cam]);
+    }
+    tcp_relay_destroy(relay);
+    for (int cam = first; cam < created; cam++) {
         pipeline_destroy(&g_pipelines[cam]);
     }
-
     shm_detection_destroy(detection_shm);
+    return result;
+}
+
+int main(int argc, char* argv[]) {
+    daemon_config_t cfg = {
+        .output_width = DEFAULT_OUTPUT_WIDTH,
+        .output_height = DEFAULT_OUTPUT_HEIGHT,
+        .fps = DEFAULT_FPS,
+        .bitrate = DEFAULT_BITRATE,
+        .single_camera = DUAL_CAMERA,
+        .log_level = LOG_LEVEL_INFO,
+        // Gain-normalized luminance. June 2026 probe data: darkness <15, usable daylight >90.
+        .switch_config =
+            {
+                .day_to_night_threshold = 40.0,
+                .night_to_day_threshold = 80.0,
+                .day_to_night_hold_seconds = 0.5,
+                .night_to_day_hold_seconds = 3.0,
+                .warmup_frames = 15,
+            },
+    };
+    parse_result_t parsed = parse_options(argc, argv, &cfg);
+    if (parsed != PARSE_OK) {
+        return parsed == PARSE_HELP ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    log_init(cfg.log_level, stdout, 0);
+    struct sigaction sa = {.sa_handler = signal_handler};
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGTERM, &sa, NULL) < 0) {
+        LOG_ERROR("Main", "Failed to install signal handlers: %s", strerror(errno));
+        return EXIT_FAILURE;
+    }
+
+    LOG_INFO("Main", "Unified Camera Daemon Starting");
+    int result = run_daemon(&cfg);
     LOG_INFO("Main", "Unified Camera Daemon Stopped");
-    return 0;
+    return result;
 }

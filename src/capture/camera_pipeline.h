@@ -1,7 +1,7 @@
 /*
  * camera_pipeline.h - Camera Pipeline Orchestration
  *
- * Integrates VIO (Video Input) and Encoder (H.264) into a unified pipeline
+ * Integrates VIO (Video Input) and Encoder (H.265) into a unified pipeline
  * Manages the capture loop: VIO → Encoder → Shared Memory
  */
 
@@ -10,7 +10,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include <signal.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include "vio_lowlevel.h"
 #include "encoder_lowlevel.h"
@@ -53,13 +53,11 @@ typedef struct {
     pthread_mutex_t switch_mutex;
     pthread_cond_t switch_cond;
 
-    // Runtime control
-    volatile bool* running_flag; // External running flag
-
     // NV12 sampling configuration (deprecated in new design)
     nv12_sampling_config_t nv12_sampling;
 
     // Configuration
+    char log_module[24];
     int camera_index;
     int sensor_width;
     int sensor_height;
@@ -118,7 +116,7 @@ int pipeline_start(camera_pipeline_t* pipeline);
  *
  * Args:
  *   pipeline: Pipeline context
- *   running_flag: Pointer to volatile bool controlling loop execution
+ *   running_flag: Pointer to atomic bool controlling loop execution
  *
  * Returns:
  *   0 on normal termination, negative error code on fatal error
@@ -126,11 +124,11 @@ int pipeline_start(camera_pipeline_t* pipeline);
  * Note:
  *   - This function blocks until *running_flag becomes false
  *   - Set *running_flag = false from signal handler to stop cleanly
- *   - H.264 encoding runs in background thread (30fps, no frame drops)
+ *   - H.265 encoding runs in background thread (30fps, no frame drops)
  *   - NV12 written at 30fps to shared memory (optional)
  *   - Prints FPS statistics every 30 frames
  */
-int pipeline_run(camera_pipeline_t* pipeline, volatile bool* running_flag);
+int pipeline_run(camera_pipeline_t* pipeline, const atomic_bool* running_flag);
 
 /**
  * Stop camera pipeline

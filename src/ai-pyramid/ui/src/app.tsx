@@ -9,9 +9,13 @@ import { Pagination } from "./components/pagination";
 import { SearchBar } from "./components/search-bar";
 import { StatsStrip } from "./components/stats-strip";
 import { AnnotatePage } from "./components/training/annotate-page";
+import { IdentityEval } from "./components/identity-eval/identity-eval";
 import { AppStore, embed } from "./lib/store";
 
 export function App() {
+  if (window.location.pathname.startsWith("/app/identity-eval")) {
+    return <IdentityEval />;
+  }
   // Route: /app/annotate → training annotation UI
   if (window.location.pathname.startsWith("/app/annotate")) {
     return <AnnotatePage />;
@@ -78,7 +82,8 @@ export function App() {
           />
           <DailySummary />
           <BackfillButton />
-          <a href="/app/annotate" class="sidebar-link">Training Annotator</a>
+          <a href="/app/annotate" class="sidebar-link">夜間フレームのアノテーション</a>
+          <a href="/app/identity-eval" class="sidebar-link">猫の判別を評価</a>
         </aside>
         <div class="standalone-main">
           <StatsStrip stats={store.stats.value} />

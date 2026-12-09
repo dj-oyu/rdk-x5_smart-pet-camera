@@ -30,6 +30,7 @@ pub fn router(state: TrainingState) -> Router {
             put(frames::update_status),
         )
         .route("/api/training/frames/{id}/image", get(frames::image))
+        .route("/api/training/frames/{id}/motion", get(frames::motion))
         .route(
             "/api/training/frames/{id}/annotations",
             get(annotations::list).put(annotations::replace),

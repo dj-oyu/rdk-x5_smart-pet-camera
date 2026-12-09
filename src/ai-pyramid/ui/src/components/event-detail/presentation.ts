@@ -15,5 +15,7 @@ export const BEHAVIOR_OPTIONS = [
 
 export function petDisplay(id: string | null, petNames: PetNames): string {
   if (!id) return "unknown";
+  if (id === "false_positive") return "誤判定（猫なし）";
+  if (id === "both") return "三毛と茶トラ";
   return petNames[id] ?? id;
 }

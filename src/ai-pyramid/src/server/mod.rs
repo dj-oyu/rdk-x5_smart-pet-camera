@@ -14,6 +14,7 @@ mod album;
 mod assets;
 mod detection;
 mod events;
+mod identity_eval;
 mod summary;
 mod test_pages;
 
@@ -54,6 +55,7 @@ pub struct AppState {
     pub local_detector: Option<Arc<crate::detect::local::LocalDetector>>,
     pub backfill_running: Arc<AtomicBool>,
     pub night_assist_host: Option<String>,
+    identity_eval_lock: Arc<Mutex<()>>,
     daily_summary_cache: Arc<Mutex<Option<summary::CachedSummary>>>,
 }
 
@@ -90,6 +92,7 @@ impl AppState {
             local_detector,
             backfill_running,
             night_assist_host,
+            identity_eval_lock: Arc::new(Mutex::new(())),
             daily_summary_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -151,6 +154,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/behaviors", get(album::handle_behaviors))
         .route("/api/daily-summary", post(summary::handle_daily_summary))
         .route("/api/pet-names", get(album::handle_pet_names))
+        .route(
+            "/api/identity-eval/decisions",
+            post(identity_eval::decisions),
+        )
         .route("/api/events", get(events::handle_sse))
         .route(
             "/api/night-assist/detections/stream",
@@ -228,6 +235,73 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn identity_eval_rejects_cross_origin_and_excess_images_before_api() {
+        let body = serde_json::json!({"samples": (0..11).map(|i| serde_json::json!({"photo_id": 1, "detection_id": i})).collect::<Vec<_>>()}).to_string();
+        let request = |origin: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/identity-eval/decisions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::HOST, "album.local")
+                .header(header::ORIGIN, origin)
+                .body(Body::from(body.clone()))
+                .unwrap()
+        };
+        assert_eq!(
+            router(test_state())
+                .oneshot(request("https://other.local"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            router(test_state())
+                .oneshot(request("https://album.local"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let missing_key = Request::builder()
+            .method("POST")
+            .uri("/api/identity-eval/decisions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::HOST, "album.local")
+            .header(header::ORIGIN, "https://album.local")
+            .body(Body::from(
+                r#"{"samples":[{"photo_id":1,"detection_id":1}]}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            router(test_state())
+                .oneshot(missing_key)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let http2_request = Request::builder()
+            .method("POST")
+            .uri("https://album.local/api/identity-eval/decisions")
+            .version(axum::http::Version::HTTP_2)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, "https://album.local")
+            .body(Body::from(
+                r#"{"samples":[{"photo_id":1,"detection_id":1}]}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            router(test_state())
+                .oneshot(http2_request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

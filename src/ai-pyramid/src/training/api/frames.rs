@@ -16,29 +16,19 @@ pub(super) async fn sync(
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
 
+    let timestamps =
+        ssh::fetch_remote_timestamps(&state.ssh_host, &state.remote_dir, state.ssh_key.as_deref())
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+
     let mut added = 0i64;
     for frame in &frames {
-        let captured_at = if let Some(ref json_name) = frame.json_filename {
-            match ssh::fetch_frame_metadata(
-                &state.ssh_host,
-                &state.remote_dir,
-                json_name,
-                state.ssh_key.as_deref(),
-            )
-            .await
-            {
-                Ok(meta) => meta
-                    .get("timestamp")
-                    .and_then(|v| v.as_f64())
-                    .and_then(|ts| {
-                        chrono::DateTime::from_timestamp(ts as i64, 0)
-                            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
-                    }),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+        let captured_at = frame
+            .json_filename
+            .as_ref()
+            .and_then(|name| timestamps.get(name))
+            .and_then(|ts| chrono::DateTime::from_timestamp(*ts as i64, 0))
+            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string());
 
         let db = state.db.clone();
         let filename = frame.filename.clone();
@@ -131,6 +121,113 @@ pub(super) async fn get(
             })))
         }
         None => Err((StatusCode::NOT_FOUND, "frame not found".to_string())),
+    }
+}
+
+/// Read the camera's recorded sidecar, preserving missing data as an error.
+pub(super) async fn motion(
+    State(state): State<Arc<TrainingState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let frame = state
+        .db
+        .request(move |reply| DbCommand::TrainingGetFrame { id, reply })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "frame not found".to_string()))?;
+    let stem = ssh::frame_stem(&frame.filename)
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid frame filename".to_string(),
+            )
+        })?;
+    let meta = ssh::fetch_frame_metadata(
+        &state.ssh_host,
+        &state.remote_dir,
+        &format!("{stem}.json"),
+        state.ssh_key.as_deref(),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "motion metadata unavailable".to_string(),
+        )
+    })?;
+    let boxes = validate_motion_metadata(&meta, frame.width, frame.height).ok_or_else(|| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid motion metadata".to_string(),
+        )
+    })?;
+    Ok(Json(serde_json::json!({"motion_bboxes": boxes})))
+}
+
+fn validate_motion_metadata(
+    meta: &serde_json::Value,
+    width: i32,
+    height: i32,
+) -> Option<Vec<serde_json::Value>> {
+    if width <= 0
+        || height <= 0
+        || meta.get("width")?.as_i64()? != i64::from(width)
+        || meta.get("height")?.as_i64()? != i64::from(height)
+    {
+        return None;
+    }
+    let boxes = meta.get("motion_bboxes")?.as_array()?;
+    let mut result = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        let x = b.get("x")?.as_i64()?;
+        let y = b.get("y")?.as_i64()?;
+        let w = b.get("w")?.as_i64()?;
+        let h = b.get("h")?.as_i64()?;
+        if x < 0
+            || y < 0
+            || w <= 0
+            || h <= 0
+            || x.checked_add(w)? > i64::from(width)
+            || y.checked_add(h)? > i64::from(height)
+        {
+            return None;
+        }
+        result.push(serde_json::json!({"x": x, "y": y, "w": w, "h": h}));
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    #[test]
+    fn validates_empty_missing_and_malformed_motion_data() {
+        assert_eq!(
+            validate_motion_metadata(
+                &serde_json::json!({"width": 10, "height": 10, "motion_bboxes": []}),
+                10,
+                10
+            ),
+            Some(vec![])
+        );
+        assert!(
+            validate_motion_metadata(&serde_json::json!({"width": 10, "height": 10}), 10, 10)
+                .is_none()
+        );
+        assert!(validate_motion_metadata(&serde_json::json!({"width": 10, "height": 10, "motion_bboxes": [{"x": 9, "y": 0, "w": 2, "h": 1}]}), 10, 10).is_none());
+        assert!(
+            validate_motion_metadata(
+                &serde_json::json!({"width": 8, "height": 10, "motion_bboxes": []}),
+                10,
+                10
+            )
+            .is_none()
+        );
     }
 }
 

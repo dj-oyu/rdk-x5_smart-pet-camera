@@ -54,24 +54,6 @@ int encoder_create(encoder_context_t* ctx, int camera_index, int width, int heig
                    int bitrate);
 
 /**
- * Encode one NV12 frame to H.265 (zero-copy, physical address input)
- *
- * Takes physical addresses of NV12 planes and produces H.265 bitstream.
- * The VPU reads directly from the physical addresses — no memcpy required.
- *
- * Args:
- *   ctx: Encoder context
- *   phys_addr_y: Physical address of Y plane
- *   phys_addr_uv: Physical address of UV plane
- *   h265_data_out: Output buffer for H.265 bitstream
- *   h265_size_out: Output size of H.265 data (bytes)
- *   max_size: Maximum size of output buffer
- *   timeout_ms: Timeout in milliseconds
- *
- * Returns:
- *   0 on success, negative error code on failure/timeout
- */
-/**
  * VPU encoder statistics (per-frame, from output_info)
  */
 typedef struct {
