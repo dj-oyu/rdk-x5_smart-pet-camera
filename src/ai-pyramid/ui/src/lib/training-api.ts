@@ -39,7 +39,7 @@ export async function fetchMotion(id: number): Promise<MotionBox[]> {
   const r = await fetch(`/api/training/frames/${id}/motion`);
   if (!r.ok) throw new Error(`動き情報を取得できません (${r.status})`);
   const data = await r.json();
-  if (!Array.isArray(data.motion_bboxes)) throw new Error("動き情報の形式が不正です");
+  if (!Array.isArray(data.motion_bboxes) || !data.motion_bboxes.every((b: MotionBox) => b && [b.x,b.y,b.w,b.h].every(Number.isFinite) && b.x >= 0 && b.y >= 0 && b.w > 0 && b.h > 0)) throw new Error("動き情報の形式が不正です");
   return data.motion_bboxes;
 }
 

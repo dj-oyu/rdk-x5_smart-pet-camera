@@ -80,6 +80,7 @@ export function createDetailStore(event: EventSummary, initPanel: number | null)
   const formPetId = signal(event.pet_id);
   const formStatus = signal(event.status);
   const formBehavior = signal(event.behavior);
+  const savedMetadata = { pet_id: event.pet_id, status: event.status, behavior: event.behavior };
 
   const comicImage = signal<HTMLImageElement | null>(null);
   const copied = signal(false);
@@ -132,10 +133,13 @@ export function createDetailStore(event: EventSummary, initPanel: number | null)
   );
 
   // --- Auto-detect after 3s if no L2 (effect tracks detLoading) ---
+  let autoScanStarted = false;
   disposers.push(effect(() => {
     if (detLoading.value) return; // wait for initial load
+    if (autoScanStarted) return; // An empty successful result is still a completed scan.
     if (detections.value.some(d => d.det_level >= 2)) return; // already scanned
     const timer = setTimeout(() => {
+      autoScanStarted = true;
       scanning.value = true;
       scanError.value = null;
       smokeHits.value = [];
@@ -145,6 +149,7 @@ export function createDetailStore(event: EventSummary, initPanel: number | null)
         .then(r => { if (!r.ok) scanError.value = r.error ?? "detection failed"; })
         .catch(e => { scanError.value = String(e); })
         .finally(() => {
+          if (initSignal.aborted) return;
           if (!scanning.peek()) return; // detection-ready SSE already finished it
           scanning.value = false;
           smokeHits.value = [];
@@ -272,7 +277,7 @@ export function createDetailStore(event: EventSummary, initPanel: number | null)
     hoveredDetId, pinnedDetId, peekMode, activeDetId,
     viewMode, activePanel, zoomedDetId,
     upscaleState, hdLoading,
-    editingId, editing, formPetId, formStatus, formBehavior,
+    editingId, editing, formPetId, formStatus, formBehavior, savedMetadata,
     comicImage, copied, visibleDets,
     upscalePanel, toggleUpscale, resetUpscaleState, dispose, event,
   };
