@@ -1,26 +1,17 @@
 #ifndef TCP_RELAY_H
 #define TCP_RELAY_H
 
-#include <pthread.h>
-#include <stdbool.h>
 #include <stdint.h>
 
-typedef struct {
-    int listen_fd;
-    int client_fd; // single client (ai-pyramid)
-    pthread_mutex_t mu;
-    bool active;
-    pthread_t accept_thread;
-} TcpRelay;
+typedef struct TcpRelay TcpRelay;
 
-// Create relay server (bind + listen, non-blocking accept)
+// Create a relay for a single receiver.
 TcpRelay* tcp_relay_create(int port);
 
-// Destroy relay server
-void tcp_relay_destroy(TcpRelay* r);
+// Stop frame producers before destroying their relay.
+void tcp_relay_destroy(TcpRelay* relay);
 
-// Send frame data to connected client (non-blocking)
-// Called from encoder_thread worker — must not block encoding
-void tcp_relay_send(TcpRelay* r, const void* data, uint32_t size);
+// Send an encoded frame without blocking on socket writes.
+void tcp_relay_send(TcpRelay* relay, const void* data, uint32_t size);
 
 #endif // TCP_RELAY_H

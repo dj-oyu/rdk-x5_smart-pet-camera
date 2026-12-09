@@ -1,7 +1,7 @@
 /*
- * encoder_thread.h - Threaded H.264 Encoder
+ * encoder_thread.h - Threaded H.265 Encoder
  *
- * Manages background H.264 encoding to maintain 30fps without blocking VIO loop
+ * Manages background H.265 encoding to maintain 30fps without blocking VIO loop
  */
 
 #ifndef ENCODER_THREAD_H
@@ -37,7 +37,7 @@ typedef struct {
 typedef struct {
     // Thread control
     pthread_t thread;
-    volatile bool running;
+    bool running;
 
     // Encoder
     encoder_context_t* encoder;
@@ -49,10 +49,10 @@ typedef struct {
     int output_width;
     int output_height;
 
-    // Queue (lock-free ring buffer)
+    // Queue (indices and wakeups protected by queue_mutex)
     encoder_frame_t queue[ENCODER_QUEUE_SIZE];
-    volatile uint32_t write_index; // Producer writes here
-    volatile uint32_t read_index;  // Consumer reads here
+    uint32_t write_index; // Producer writes here
+    uint32_t read_index;  // Consumer reads here
 
     // VSE handle (for releasing frames after encoding)
     hbn_vnode_handle_t vse_handle;
@@ -65,8 +65,8 @@ typedef struct {
     pthread_cond_t queue_cond;
 
     // Statistics
-    volatile uint64_t frames_encoded;
-    volatile uint64_t frames_dropped;
+    _Atomic uint64_t frames_encoded;
+    _Atomic uint64_t frames_dropped;
 
     // Night-assist TCP relay (NULL if disabled)
     TcpRelay* tcp_relay;
@@ -78,8 +78,7 @@ typedef struct {
  * Args:
  *   ctx: Encoder thread context to initialize
  *   encoder: Encoder context (must be already initialized)
- *   shm_h264: H.265 shared memory
- *   shm_h264_name: H.265 shared memory name (for logging)
+ *   shm_h265_zc: H.265 zero-copy shared memory
  *   output_width: Output width
  *   output_height: Output height
  *   vse_handle: VSE handle (for releasing frames after encoding)
@@ -103,7 +102,7 @@ int encoder_thread_create(encoder_thread_t* ctx, encoder_context_t* encoder,
 int encoder_thread_start(encoder_thread_t* ctx);
 
 /**
- * Push VSE frame to encoder queue (zero-copy, non-blocking)
+ * Push VSE frame to encoder queue without waiting for encoding or a free slot
  *
  * Args:
  *   ctx: Encoder thread context
@@ -113,10 +112,10 @@ int encoder_thread_start(encoder_thread_t* ctx);
  *   timestamp: Frame timestamp
  *
  * Returns:
- *   0 on success, -1 if queue is full (frame dropped, caller must release)
+ *   0 on success, -1 if stopped or queue is full (frame dropped, caller must release)
  *
  * Note:
- *   - Zero-copy: passes VSE phys_addr directly to VPU encoder
+ *   - The worker copies the NV12 planes into VPU-owned input buffers.
  *   - Caller must NOT release vse_frame on success (encoder thread will release)
  *   - Caller MUST release vse_frame on failure (-1 return)
  */
