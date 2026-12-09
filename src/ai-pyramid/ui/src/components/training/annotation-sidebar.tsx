@@ -14,7 +14,8 @@ export function AnnotationSidebar({
 }) {
   return (
     <div class="annotate-sidebar">
-      <h3>Annotations</h3>
+      <h3>正解の枠</h3>
+      <p>2匹なら1匹ずつ枠を描いてください。次の猫を描く前に「別の猫の枠を描く」を押してから種類を選びます。選択中の枠があると種類の変更はその枠にも適用されます。猫なしの画像は枠を作らず「確認済み」にします。</p>
       {boxes.length === 0 ? (
         <p class="hint">Click and drag on the image to draw a bounding box.</p>
       ) : (

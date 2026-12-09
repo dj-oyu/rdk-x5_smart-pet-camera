@@ -56,7 +56,7 @@ export function AlbumView() {
       <div class="panel album-panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <h2>アルバム</h2>
-          {albumSrc.value && <a href={albumSrc.value.split('?')[0]} target="_blank" class="album-link" title="別タブで開く">↗</a>}
+          {albumSrc.value && <span><a href={`${albumSrc.value.split('?')[0]}/annotate`} target="_blank" rel="noopener noreferrer" class="album-link">夜間フレーム</a>{' '}<a href={`${albumSrc.value.split('?')[0]}/identity-eval`} target="_blank" rel="noopener noreferrer" class="album-link">猫の判別評価</a>{' '}<a href={albumSrc.value.split('?')[0]} target="_blank" rel="noopener noreferrer" class="album-link" title="別タブで開く">↗</a></span>}
         </div>
         {albumOffline.value ? (
           <div class="album-offline">アルバムサービスに接続できません</div>

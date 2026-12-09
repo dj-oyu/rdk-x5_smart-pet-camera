@@ -33,6 +33,16 @@ export type AnnotationInput = {
   height: number;
 };
 
+export type MotionBox = { x: number; y: number; w: number; h: number };
+
+export async function fetchMotion(id: number): Promise<MotionBox[]> {
+  const r = await fetch(`/api/training/frames/${id}/motion`);
+  if (!r.ok) throw new Error(`動き情報を取得できません (${r.status})`);
+  const data = await r.json();
+  if (!Array.isArray(data.motion_bboxes)) throw new Error("動き情報の形式が不正です");
+  return data.motion_bboxes;
+}
+
 export type TrainingStats = {
   total: number;
   pending: number;

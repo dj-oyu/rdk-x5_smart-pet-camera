@@ -15,6 +15,7 @@ import {
 import { AnnotateCanvas } from "./annotate-canvas";
 import { BgModelPanel, CleanupModal } from "./training-dialogs";
 import { TrainingFrameCard } from "./training-frame-card";
+import { MotionSummary } from "./motion-summary";
 
 type StatusFilter = "all" | "pending" | "approved" | "rejected";
 
@@ -196,7 +197,7 @@ export function AnnotatePage() {
   return (
     <div class="training-page">
       <header class="training-header">
-        <h1>Training Dataset</h1>
+        <h1>夜間フレームのアノテーション</h1>
         <button
           class={`btn-bg-model ${bgStatus.value?.stale ? "stale" : ""}`}
           onClick={() => (showBgPanel.value = !showBgPanel.value)}
@@ -226,6 +227,9 @@ export function AnnotatePage() {
           {syncing.value ? "Syncing..." : "Sync from RDK X5"}
         </button>
       </header>
+
+      <p>フレームを開いて猫を1匹ずつ囲み、三毛・茶トラを指定して保存します。猫がいない場合は枠なしのまま「確認済み」にします。枠を保存してから確認済みにすると集計対象になります。</p>
+      <MotionSummary />
 
       {stats.value && (
         <div class="training-stats">

@@ -339,6 +339,16 @@ async fn external_process_routes_fail_safely_before_spawning_tools() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(String::from_utf8(body).unwrap(), "frame not found");
 
+    let (status, body) = send(
+        &fixture.state,
+        Method::GET,
+        "/api/training/frames/999999/motion",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(String::from_utf8(body).unwrap(), "frame not found");
+
     let (status, body) = send(&fixture.state, Method::POST, "/api/training/bg/build", None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(

@@ -431,7 +431,8 @@ impl PhotoStore {
                 "SELECT panel_index, COALESCE(pet_id_override, pet_class) \
                  FROM detections \
                  WHERE photo_id = ?1 AND yolo_class = 'cat' AND det_level = 1 \
-                   AND COALESCE(pet_id_override, pet_class) IS NOT NULL",
+                   AND COALESCE(pet_id_override, pet_class) IS NOT NULL \
+                   AND COALESCE(pet_id_override, pet_class) NOT IN ('false_positive', 'both')",
             )?;
             let rows = q.query_map(params![photo_id], |row| {
                 Ok((row.get::<_, Option<i32>>(0)?, row.get::<_, String>(1)?))
@@ -706,18 +707,17 @@ impl PhotoStore {
             "SELECT COALESCE(pet_id_override, pet_class) AS effective_pet
              FROM detections
              WHERE photo_id = ?1 AND yolo_class = 'cat' AND COALESCE(pet_id_override, pet_class) IS NOT NULL
+               AND COALESCE(pet_id_override, pet_class) NOT IN ('false_positive', 'both')
              GROUP BY effective_pet
              ORDER BY COUNT(*) DESC
              LIMIT 1",
             params![photo_id],
             |row| row.get(0),
         ).optional()?;
-        if let Some(pet_id) = winner {
-            self.conn.execute(
-                "UPDATE photos SET pet_id = ?1 WHERE id = ?2",
-                params![pet_id, photo_id],
-            )?;
-        }
+        self.conn.execute(
+            "UPDATE photos SET pet_id = ?1 WHERE id = ?2",
+            params![winner, photo_id],
+        )?;
         Ok(())
     }
 
@@ -1343,6 +1343,42 @@ mod tests {
         store.update_detection_override(2, "mike").unwrap();
         let photo = store.get_by_filename("test.jpg").unwrap().unwrap();
         assert_eq!(photo.pet_id.as_deref(), Some("mike"));
+
+        // A false detection must neither vote nor become the photo's identity.
+        store
+            .update_detection_override(1, "false_positive")
+            .unwrap();
+        assert_eq!(
+            store
+                .get_by_filename("test.jpg")
+                .unwrap()
+                .unwrap()
+                .pet_id
+                .as_deref(),
+            Some("mike")
+        );
+        store
+            .update_detection_override(2, "false_positive")
+            .unwrap();
+        assert_eq!(
+            store.get_by_filename("test.jpg").unwrap().unwrap().pet_id,
+            None
+        );
+        store.update_detection_override(1, "chatora").unwrap();
+        assert_eq!(
+            store
+                .get_by_filename("test.jpg")
+                .unwrap()
+                .unwrap()
+                .pet_id
+                .as_deref(),
+            Some("chatora")
+        );
+        store.update_detection_override(1, "both").unwrap();
+        assert_eq!(
+            store.get_by_filename("test.jpg").unwrap().unwrap().pet_id,
+            None
+        );
 
         // cup detection override should not affect majority (yolo_class != cat)
         // (cup detection id=3 is not a cat, so it's excluded from majority)

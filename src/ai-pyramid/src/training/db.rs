@@ -118,7 +118,7 @@ impl PhotoStore {
         self.conn.execute(
             "INSERT INTO training_frames (filename, width, height, captured_at)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(filename) DO UPDATE SET width=?2, height=?3, captured_at=?4",
+             ON CONFLICT(filename) DO UPDATE SET width=?2, height=?3, captured_at=COALESCE(?4, training_frames.captured_at)",
             params![filename, width, height, captured_at],
         )?;
         let id = self.conn.query_row(
@@ -523,6 +523,18 @@ mod tests {
         let updated = store.get_training_frame(first_id).unwrap().unwrap();
         assert_eq!((updated.width, updated.height), (1280, 720));
         assert_eq!(updated.captured_at.as_deref(), Some("new-timestamp"));
+        store
+            .upsert_training_frame("frame-b.nv12", 1280, 720, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_training_frame(first_id)
+                .unwrap()
+                .unwrap()
+                .captured_at
+                .as_deref(),
+            Some("new-timestamp")
+        );
     }
 
     #[test]

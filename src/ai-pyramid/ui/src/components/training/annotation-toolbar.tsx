@@ -50,16 +50,16 @@ export function AnnotationToolbar({
       <div class="class-selector">
         {DEFAULT_CLASSES.map((cls) => (
           <button key={cls} class={`class-btn ${currentClass === cls ? "active" : ""}`} style={{ borderColor: classColor(cls) }} onClick={() => onClassChange(cls)}>
-            {cls}
+            {({ mike: "三毛", chatora: "茶トラ", cat: "猫・種類不明", other: "猫以外" } as Record<string, string>)[cls] ?? cls}
           </button>
         ))}
       </div>
       <button class="btn-delete" onClick={onDelete} disabled={!selected}>Delete bbox</button>
       <span class="bbox-count">{boxCount} boxes</span>
-      <button class="btn-save" onClick={onSave} disabled={saving || !dirty}>{saving ? "Saving..." : "Save"}</button>
+      <button class="btn-save" onClick={onSave} disabled={saving || !dirty}>{saving ? "保存中..." : "枠を保存"}</button>
       <div class="status-btns">
-        <button class={`btn-approve ${frame.status === "approved" ? "active" : ""}`} onClick={() => onStatusChange(frame, "approved")}>Approve</button>
-        <button class={`btn-reject ${frame.status === "rejected" ? "active" : ""}`} onClick={() => onStatusChange(frame, "rejected")}>Reject</button>
+        <button class={`btn-approve ${frame.status === "approved" ? "active" : ""}`} onClick={() => onStatusChange(frame, "approved")}>確認済み（評価対象）</button>
+        <button class={`btn-reject ${frame.status === "rejected" ? "active" : ""}`} onClick={() => onStatusChange(frame, "rejected")}>対象外</button>
       </div>
     </div>
   );

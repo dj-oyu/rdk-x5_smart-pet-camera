@@ -1,6 +1,6 @@
 import type { AnnotationInput, TrainingAnnotation } from "../../lib/training-api";
 
-export const DEFAULT_CLASSES = ["cat", "mike", "chatora", "other"];
+export const DEFAULT_CLASSES = ["mike", "chatora", "cat", "other"];
 
 export type BBox = AnnotationInput & { id?: number };
 
