@@ -219,8 +219,12 @@ int encoder_encode_external(encoder_context_t* ctx, const hb_mem_graphic_buf_t* 
         source->size[0] > UINT32_MAX || source->size[1] > UINT32_MAX - source->size[0]) {
         return -EINVAL;
     }
+    // A contiguous VSE frame has one DMA buffer FD. The chroma plane still has its own address.
+    if (source->fd[0] < 0 || (!source->is_contig && source->fd[1] < 0)) {
+        return -EINVAL;
+    }
     for (int plane = 0; plane < 2; plane++) {
-        if (!source->virt_addr[plane] || source->phys_addr[plane] == 0 || source->fd[plane] < 0 ||
+        if (!source->virt_addr[plane] || source->phys_addr[plane] == 0 ||
             source->size[plane] == 0) {
             return -EINVAL;
         }
