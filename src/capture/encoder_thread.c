@@ -8,6 +8,7 @@
 #include "encoder_thread.h"
 #include "logger.h"
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int64_t monotonic_ms(void) {
@@ -16,22 +17,40 @@ static int64_t monotonic_ms(void) {
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-static void encode_frame(encoder_thread_t* ctx, encoder_frame_t* frame) {
+static int encode_input(encoder_thread_t* ctx, encoder_frame_t* frame, encoder_output_t* output) {
     const int timeout_ms = 2000;
     const hb_mem_graphic_buf_t* buffer = &frame->vse_frame.buffer;
+    if (ctx->encoder->external_input) {
+        int ret = encoder_encode_external(ctx->encoder, buffer, timeout_ms, output);
+        if (ret == 0) {
+            hbn_vnode_releaseframe(ctx->vse_handle, 0, &frame->vse_frame);
+            return 0;
+        }
+
+        LOG_WARN("EncoderThread", "Camera %d external input failed (%d); retrying with a copy",
+                 frame->camera_id, ret);
+        if (ctx->prev_enc_out.vir_ptr) {
+            encoder_release_output(ctx->encoder, &ctx->prev_enc_out, timeout_ms);
+            ctx->prev_enc_out.vir_ptr = NULL;
+        }
+        // Keep the VSE frame pinned until the SDK has confirmed closure of the old codec.
+        ret = encoder_fallback_to_copy(ctx->encoder);
+        if (ret != 0) {
+            LOG_ERROR("EncoderThread", "Cannot recover the encoder safely: %d", ret);
+            _Exit(EXIT_FAILURE);
+        }
+    }
+
     int ret = encoder_submit_nv12(ctx->encoder, (const uint8_t*)buffer->virt_addr[0],
                                   (const uint8_t*)buffer->virt_addr[1], buffer->size[0],
                                   buffer->size[1], timeout_ms);
-
-    // VPU now owns the input copy. Return the VSE buffer even if submission failed.
     hbn_vnode_releaseframe(ctx->vse_handle, 0, &frame->vse_frame);
-    if (ret != 0) {
-        LOG_WARN("EncoderThread", "Input submission failed: %d", ret);
-        return;
-    }
+    return ret == 0 ? encoder_receive_output(ctx->encoder, output, timeout_ms) : ret;
+}
 
+static void encode_frame(encoder_thread_t* ctx, encoder_frame_t* frame) {
     encoder_output_t enc_out;
-    ret = encoder_receive_output(ctx->encoder, &enc_out, timeout_ms);
+    int ret = encode_input(ctx, frame, &enc_out);
     if (ret == 0 && enc_out.vir_ptr && enc_out.data_size > 0) {
         if (ctx->shm_h265_zc) {
             H265ZeroCopyFrame zc = {

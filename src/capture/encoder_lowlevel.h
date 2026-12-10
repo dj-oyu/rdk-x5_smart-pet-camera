@@ -9,6 +9,10 @@
 #define ENCODER_LOWLEVEL_H
 
 #include <stdint.h>
+#include <stdbool.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+#include <hb_mem_mgr.h>
 #include <stddef.h>
 #include "hb_media_codec.h"
 
@@ -17,6 +21,13 @@
  */
 typedef struct {
     media_codec_context_t codec_ctx;
+    bool initialized;
+    bool started;
+    bool external_input;
+    bool listener_ready;
+    sem_t input_consumed;
+    uintptr_t next_token;
+    atomic_uintptr_t expected_token;
 
     // Configuration
     int camera_index; // Camera index (for multi-instance)
@@ -77,6 +88,14 @@ typedef struct {
 // Copy NV12 into a VPU-owned buffer and submit it. The source is no longer needed on return.
 int encoder_submit_nv12(encoder_context_t* ctx, const uint8_t* nv12_y, const uint8_t* nv12_uv,
                         size_t y_size, size_t uv_size, int timeout_ms);
+
+// Encode directly from a VSE descriptor. The caller must hold the input until success or
+// a successful encoder_fallback_to_copy() (which closes the external codec first).
+int encoder_encode_external(encoder_context_t* ctx, const hb_mem_graphic_buf_t* source,
+                            int timeout_ms, encoder_output_t* out);
+
+// Tear down the external codec before starting a codec with internally owned inputs.
+int encoder_fallback_to_copy(encoder_context_t* ctx);
 
 // Dequeue the encoded output. A successful call transfers the buffer to the caller.
 int encoder_receive_output(encoder_context_t* ctx, encoder_output_t* out, int timeout_ms);
