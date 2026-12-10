@@ -29,6 +29,7 @@ typedef struct {
     uint64_t frame_number;     // Frame number
     int camera_id;             // Camera ID
     struct timespec timestamp; // Frame timestamp
+    int64_t deadline_ms;       // Monotonic queue expiration in live mode
 } encoder_frame_t;
 
 /**
@@ -48,13 +49,14 @@ typedef struct {
     // Configuration
     int output_width;
     int output_height;
+    int max_queue_age_ms; // Zero preserves FIFO behavior. Set before starting the worker.
 
     // Queue (indices and wakeups protected by queue_mutex)
     encoder_frame_t queue[ENCODER_QUEUE_SIZE];
     uint32_t write_index; // Producer writes here
     uint32_t read_index;  // Consumer reads here
 
-    // VSE handle (for releasing frames after encoding)
+    // VSE handle (for returning input buffers)
     hbn_vnode_handle_t vse_handle;
 
     // Previous VPU output (held for Go to import, released on next frame)
@@ -112,7 +114,8 @@ int encoder_thread_start(encoder_thread_t* ctx);
  *   timestamp: Frame timestamp
  *
  * Returns:
- *   0 on success, -1 if stopped or queue is full (frame dropped, caller must release)
+ *   0 on success, -1 if stopped or the FIFO queue is full (caller must release).
+ *   In live mode, a full queue drops its oldest waiting frame before accepting the new one.
  *
  * Note:
  *   - The worker copies the NV12 planes into VPU-owned input buffers.

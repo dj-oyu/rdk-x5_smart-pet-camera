@@ -10,6 +10,12 @@
 #include <stdatomic.h>
 #include <string.h>
 
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 static void encode_frame(encoder_thread_t* ctx, encoder_frame_t* frame) {
     const int timeout_ms = 2000;
     const hb_mem_graphic_buf_t* buffer = &frame->vse_frame.buffer;
@@ -74,6 +80,7 @@ static void* encoder_thread_worker(void* arg) {
 
     LOG_INFO("EncoderThread", "Worker started (zero-copy output)");
 
+    const bool live = ctx->max_queue_age_ms > 0;
     pthread_mutex_lock(&ctx->queue_mutex);
     while (ctx->running) {
         if (ctx->read_index == ctx->write_index) {
@@ -82,10 +89,25 @@ static void* encoder_thread_worker(void* arg) {
         }
 
         encoder_frame_t* frame = &ctx->queue[ctx->read_index % ENCODER_QUEUE_SIZE];
+        encoder_frame_t live_frame;
+        if (live) {
+            // Transfer the in-flight descriptor out of the ring so a producer may evict
+            // waiting frames while encoding runs.
+            live_frame = *frame;
+            frame = &live_frame;
+            ctx->read_index++;
+        }
         pthread_mutex_unlock(&ctx->queue_mutex);
-        encode_frame(ctx, frame);
+        if (live && monotonic_ms() >= frame->deadline_ms) {
+            hbn_vnode_releaseframe(ctx->vse_handle, 0, &frame->vse_frame);
+            atomic_fetch_add_explicit(&ctx->frames_dropped, 1, memory_order_relaxed);
+        } else {
+            encode_frame(ctx, frame);
+        }
         pthread_mutex_lock(&ctx->queue_mutex);
-        ctx->read_index++;
+        if (!live) {
+            ctx->read_index++;
+        }
     }
     // The producer can no longer enqueue. Return any unprocessed VSE frames.
     while (ctx->read_index != ctx->write_index) {
@@ -154,11 +176,22 @@ int encoder_thread_push_frame(encoder_thread_t* ctx, const hbn_vnode_image_t* vs
     if (!ctx || !vse_frame)
         return -1;
 
+    const bool live = ctx->max_queue_age_ms > 0;
+    const int64_t deadline_ms = live ? monotonic_ms() + ctx->max_queue_age_ms : 0;
+    hbn_vnode_image_t evicted_frame;
+
     pthread_mutex_lock(&ctx->queue_mutex);
-    if (!ctx->running || ctx->write_index - ctx->read_index >= ENCODER_QUEUE_SIZE) {
+    const bool full = ctx->write_index - ctx->read_index >= ENCODER_QUEUE_SIZE;
+    if (!ctx->running || (full && !live)) {
         atomic_fetch_add_explicit(&ctx->frames_dropped, 1, memory_order_relaxed);
         pthread_mutex_unlock(&ctx->queue_mutex);
         return -1;
+    }
+
+    if (full) {
+        evicted_frame = ctx->queue[ctx->read_index % ENCODER_QUEUE_SIZE].vse_frame;
+        ctx->read_index++;
+        atomic_fetch_add_explicit(&ctx->frames_dropped, 1, memory_order_relaxed);
     }
 
     const uint32_t slot = ctx->write_index % ENCODER_QUEUE_SIZE;
@@ -167,12 +200,16 @@ int encoder_thread_push_frame(encoder_thread_t* ctx, const hbn_vnode_image_t* vs
     frame->frame_number = frame_number;
     frame->camera_id = camera_id;
     frame->timestamp = timestamp;
+    frame->deadline_ms = deadline_ms;
 
     if (ctx->write_index == ctx->read_index) {
         pthread_cond_signal(&ctx->queue_cond);
     }
     ctx->write_index++;
     pthread_mutex_unlock(&ctx->queue_mutex);
+    if (full) {
+        hbn_vnode_releaseframe(ctx->vse_handle, 0, &evicted_frame);
+    }
     return 0;
 }
 
