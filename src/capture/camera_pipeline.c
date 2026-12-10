@@ -266,16 +266,37 @@ static void log_yolo_buffer(const char* module, const hb_mem_graphic_buf_t* gb) 
     LOG_DEBUG(module, "YOLO frame#0 raw[0..159]: %s", dump);
 }
 
+enum { AUX_FRAME_BUDGET_MS = 24, AUX_CHANNEL_TIMEOUT_MS = 10 };
+
+static int64_t monotonic_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+static int auxiliary_timeout_ms(int64_t deadline_ns, int channels_remaining) {
+    const int64_t remaining_ns = deadline_ns - monotonic_ns();
+    // Reserve a share of the remaining time for every channel still to be read.
+    const int64_t timeout_ms = remaining_ns / (1000000 * channels_remaining);
+    if (timeout_ms <= 0) {
+        return 0;
+    }
+    return timeout_ms < AUX_CHANNEL_TIMEOUT_MS ? (int)timeout_ms : AUX_CHANNEL_TIMEOUT_MS;
+}
+
 typedef enum { PREVIEW_YOLO, PREVIEW_MJPEG } preview_channel_t;
 
 static void publish_preview(camera_pipeline_t* pipeline, published_frames_t* frames,
                             preview_channel_t channel, uint64_t frame_number,
-                            struct timespec timestamp, float brightness) {
+                            struct timespec timestamp, float brightness, int timeout_ms) {
+    if (timeout_ms <= 0) {
+        return;
+    }
     const bool is_yolo = channel == PREVIEW_YOLO;
     hbn_vnode_image_t* current = &frames->slots[frames->next];
     memset(current, 0, sizeof(*current));
-    int ret = is_yolo ? vio_get_frame_ch1(&pipeline->vio, current, 10)
-                      : vio_get_frame_ch2(&pipeline->vio, current, 10);
+    int ret = is_yolo ? vio_get_frame_ch1(&pipeline->vio, current, timeout_ms)
+                      : vio_get_frame_ch2(&pipeline->vio, current, timeout_ms);
     if (ret != 0) {
         if (frame_number % 30 == 0) {
             LOG_DEBUG(pipeline->log_module, "vio_get_frame_ch%d failed: %d", is_yolo ? 1 : 2, ret);
@@ -319,14 +340,18 @@ static void publish_preview(camera_pipeline_t* pipeline, published_frames_t* fra
     }
 }
 
-static void publish_roi_frames(camera_pipeline_t* pipeline, uint64_t frame_number,
-                               float brightness) {
+static void publish_roi_frames(camera_pipeline_t* pipeline, uint64_t frame_number, float brightness,
+                               int64_t deadline_ns) {
     for (int i = 0; i < NUM_ROI_REGIONS; i++) {
         if (pipeline->shm_roi_zc[i] == NULL)
             continue;
 
+        const int timeout_ms = auxiliary_timeout_ms(deadline_ns, NUM_ROI_REGIONS - i + 1);
+        if (timeout_ms == 0) {
+            continue;
+        }
         hbn_vnode_image_t roi_frame = {0};
-        int roi_ret = vio_get_frame_roi(&pipeline->vio, i, &roi_frame, 10);
+        int roi_ret = vio_get_frame_roi(&pipeline->vio, i, &roi_frame, timeout_ms);
         if (roi_ret == 0) {
             if (frame_number == 0) {
                 LOG_DEBUG(pipeline->log_module, "ROI[%d]: %dx%d, planes=%d, share_id=[%d,%d]", i,
@@ -445,13 +470,18 @@ int pipeline_run(camera_pipeline_t* pipeline, const atomic_bool* running_flag) {
             vio_release_frame(&pipeline->vio, &vio_frame);
         }
 
+        const bool night = pipeline->camera_index == 1;
+        const int channel_count = 2 + (night ? NUM_ROI_REGIONS : 0);
+        const int64_t deadline_ns = monotonic_ns() + AUX_FRAME_BUDGET_MS * 1000000;
         publish_preview(pipeline, &yolo, PREVIEW_YOLO, frame_number, frame_timestamp,
-                        cached_brightness.brightness_avg);
-        if (pipeline->camera_index == 1) {
-            publish_roi_frames(pipeline, frame_number, cached_brightness.brightness_avg);
+                        cached_brightness.brightness_avg,
+                        auxiliary_timeout_ms(deadline_ns, channel_count));
+        if (night) {
+            publish_roi_frames(pipeline, frame_number, cached_brightness.brightness_avg,
+                               deadline_ns);
         }
         publish_preview(pipeline, &mjpeg, PREVIEW_MJPEG, frame_number, frame_timestamp,
-                        cached_brightness.brightness_avg);
+                        cached_brightness.brightness_avg, auxiliary_timeout_ms(deadline_ns, 1));
 
         frame_number++;
 

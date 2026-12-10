@@ -96,22 +96,15 @@ int encoder_create(encoder_context_t* ctx, int camera_index, int width, int heig
     return 0;
 }
 
-int encoder_encode_frame_zerocopy(encoder_context_t* ctx, const uint8_t* nv12_y,
-                                  const uint8_t* nv12_uv, size_t y_size, size_t uv_size,
-                                  int timeout_ms, encoder_output_t* out) {
-    int ret = 0;
-
-    if (!ctx || !nv12_y || !nv12_uv || !out) {
+int encoder_submit_nv12(encoder_context_t* ctx, const uint8_t* nv12_y, const uint8_t* nv12_uv,
+                        size_t y_size, size_t uv_size, int timeout_ms) {
+    if (!ctx || !nv12_y || !nv12_uv) {
         return -1;
     }
 
-    memset(out, 0, sizeof(encoder_output_t));
-
     media_codec_buffer_t input_buffer = {0};
-    media_codec_output_buffer_info_t output_info = {0};
-
     // Dequeue encoder input buffer
-    ret = hb_mm_mc_dequeue_input_buffer(&ctx->codec_ctx, &input_buffer, timeout_ms);
+    int ret = hb_mm_mc_dequeue_input_buffer(&ctx->codec_ctx, &input_buffer, timeout_ms);
     if (ret != 0) {
         LOG_ERROR("Encoder", "hb_mm_mc_dequeue_input_buffer failed: %d", ret);
         return ret;
@@ -145,9 +138,20 @@ int encoder_encode_frame_zerocopy(encoder_context_t* ctx, const uint8_t* nv12_y,
         return ret;
     }
 
+    return 0;
+}
+
+int encoder_receive_output(encoder_context_t* ctx, encoder_output_t* out, int timeout_ms) {
+    if (!ctx || !out) {
+        return -1;
+    }
+
+    memset(out, 0, sizeof(*out));
+    media_codec_output_buffer_info_t output_info = {0};
+
     // Dequeue encoder output buffer (DO NOT release — caller owns it)
-    ret = hb_mm_mc_dequeue_output_buffer(&ctx->codec_ctx, &out->output_buffer, &output_info,
-                                         timeout_ms);
+    int ret = hb_mm_mc_dequeue_output_buffer(&ctx->codec_ctx, &out->output_buffer, &output_info,
+                                             timeout_ms);
     if (ret != 0) {
         LOG_ERROR("Encoder", "hb_mm_mc_dequeue_output_buffer failed: %d", ret);
         return ret;

@@ -9,6 +9,7 @@
 #include "tcp_relay.h"
 #include <errno.h>
 #include <getopt.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <signal.h>
@@ -121,6 +122,7 @@ typedef struct {
     int fps;
     int bitrate;
     int single_camera;
+    int max_queue_age_ms;
     log_level_t log_level;
     CameraSwitchConfig switch_config;
 } daemon_config_t;
@@ -133,6 +135,7 @@ static parse_result_t parse_options(int argc, char* argv[], daemon_config_t* cfg
         OPT_NIGHT_DAY_THRESHOLD,
         OPT_DAY_NIGHT_HOLD,
         OPT_NIGHT_DAY_HOLD,
+        OPT_LIVE_MAX_QUEUE_MS,
     };
 
     static const struct option long_options[] = {
@@ -145,6 +148,7 @@ static parse_result_t parse_options(int argc, char* argv[], daemon_config_t* cfg
         {"night-day-threshold", required_argument, 0, OPT_NIGHT_DAY_THRESHOLD},
         {"day-night-hold", required_argument, 0, OPT_DAY_NIGHT_HOLD},
         {"night-day-hold", required_argument, 0, OPT_NIGHT_DAY_HOLD},
+        {"live-max-queue-ms", required_argument, 0, OPT_LIVE_MAX_QUEUE_MS},
         {"verbose", no_argument, 0, 'v'},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}};
@@ -164,6 +168,17 @@ static parse_result_t parse_options(int argc, char* argv[], daemon_config_t* cfg
         case OPT_NIGHT_DAY_HOLD:
             cfg->switch_config.night_to_day_hold_seconds = atof(optarg);
             break;
+        case OPT_LIVE_MAX_QUEUE_MS: {
+            char* end;
+            errno = 0;
+            const long value = strtol(optarg, &end, 10);
+            if (errno != 0 || end == optarg || *end != '\0' || value < 0 || value > INT_MAX) {
+                fprintf(stderr, "--live-max-queue-ms must be a non-negative integer\n");
+                return PARSE_INVALID;
+            }
+            cfg->max_queue_age_ms = (int)value;
+            break;
+        }
         case 'W':
             cfg->output_width = atoi(optarg);
             break;
@@ -198,6 +213,8 @@ static parse_result_t parse_options(int argc, char* argv[], daemon_config_t* cfg
             printf("  --night-day-threshold V  Switch signal above V goes DAY (default 80)\n");
             printf("  --day-night-hold S       Hold seconds before DAY->NIGHT (default 0.5)\n");
             printf("  --night-day-hold S       Hold seconds before NIGHT->DAY (default 3.0)\n");
+            printf("  --live-max-queue-ms N   Drop old queued frames for live viewing (default 0, "
+                   "disabled)\n");
             return PARSE_HELP;
         default:
             return PARSE_INVALID;
@@ -238,6 +255,7 @@ static int run_daemon(const daemon_config_t* cfg) {
             goto cleanup;
         }
         created++;
+        pipeline->encoder_thread.max_queue_age_ms = cfg->max_queue_age_ms;
         if (cam == CAMERA_MODE_NIGHT) {
             relay = tcp_relay_create(NIGHT_RELAY_PORT);
             pipeline->encoder_thread.tcp_relay = relay;
