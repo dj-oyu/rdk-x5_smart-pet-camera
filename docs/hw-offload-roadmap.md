@@ -195,22 +195,24 @@ After:  VSE Ch2-4 HW crop+resize (~0ms) → nano2D letterbox → BPU
 - [ ] ラウンドロビン切り替えの動作確認
 - [ ] モーション検出との連携確認
 
-#### 2-2c. H.265エンコーダーのmemcpy削減 ✅
+#### 2-2c. H.265エンコーダー入力のコピー削減
 
-**対象**: `src/capture/encoder_lowlevel.c`, `src/capture/encoder_thread.c`
-**実装済み**: VSE virt_addr → VPU 直接memcpy (pool buffer経由の2回memcpyを1回に削減)。
-VPU phys_addr直接入力はVPU APIの制約で不可のため、memcpy 1回が最適解。
+現行の実装はVSEからVPUの内部入力バッファへNV12を1回コピーする。
+入力をVPUに提出した時点でVSEフレームを返却し、ビットストリームの出力はその後で回収する。
 
-VSE Ch0 出力の `phys_addr` を直接エンコーダー入力に使用し、memcpyを排除。
+外部入力はRDK X5で別途検証する。過去のVSE物理アドレス直接指定では動作を確認できなかった。
+搭載SDKには `external_frame_buf` と `on_input_buffer_consumed` がある。
+`hb_mm_mc_set_callback` を使うと非同期モードになるため、既存の同期出力回収と組み合わせられるかも確認する。
 
-```c
-// Before:
-memcpy(input_buffer.vframe_buf.vir_ptr[0], vse_frame.virt_addr[0], y_size);
+実機試験は保守時間帯に、現行の内部バッファ入力と同じ解像度・fpsで比較する。
 
-// After:
-input_buffer.vframe_buf.phy_ptr[0] = vse_frame.phys_addr[0];
-input_buffer.vframe_buf.phy_ptr[1] = vse_frame.phys_addr[1];
-```
+1. 外部入力を有効にした試験用VPUセッションに、SDKの外部NV12バッファを渡してH.265をデコードする。
+2. VSEバッファで再試験し、NV12のストライド、各プレーンのアドレスとFD、キャッシュ整合性を確認する。
+3. 入力消費通知でVSEフレームを一度だけ返す。提出失敗、タイムアウト、停止時にも、VPUが使用中のバッファが再利用されないことを確認する。
+4. 昼夜それぞれでデコード画像、入力バッファ保持時間のp95、VSE取得タイムアウト、CPU使用率を比較する。
+
+1280×720、30 fpsのNV12で省けるコピーのペイロードは理論上約41.5 MB/s。
+RDK X5で消費通知、停止時のバッファ解放、デコード品質を確認できるまでは内部バッファ入力を使う。
 
 ### 2-3. CPUを映像処理から解放
 
