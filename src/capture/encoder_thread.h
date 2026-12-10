@@ -22,7 +22,7 @@
  * Frame data for encoder queue
  */
 typedef struct {
-    // VSE frame held until its NV12 planes are copied into the VPU input buffer
+    // VSE frame held until the VPU consumes it or its NV12 planes have been copied
     hbn_vnode_image_t vse_frame; // VSE output frame (virt_addr used for encoding)
 
     // Metadata
@@ -118,7 +118,7 @@ int encoder_thread_start(encoder_thread_t* ctx);
  *   In live mode, a full queue drops its oldest waiting frame before accepting the new one.
  *
  * Note:
- *   - The worker copies the NV12 planes into VPU-owned input buffers.
+ *   - The worker holds the source while the VPU is using external NV12 input.
  *   - Caller must NOT release vse_frame on success (encoder thread will release)
  *   - Caller MUST release vse_frame on failure (-1 return)
  */
