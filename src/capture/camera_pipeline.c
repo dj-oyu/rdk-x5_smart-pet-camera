@@ -7,6 +7,8 @@
 #include "isp_brightness.h"
 #include "logger.h"
 #include <hbn_isp_api.h>
+#include <errno.h>
+#include <sys/file.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -75,6 +77,7 @@ static void close_pipeline_shm(camera_pipeline_t* pipeline) {
     for (int i = 0; i < NUM_ROI_REGIONS; i++) {
         if (pipeline->shm_roi_zc[i]) {
             shm_roi_zc_destroy(pipeline->shm_roi_zc[i], roi_names[i]);
+            close(pipeline->roi_lock_fd[i]);
             pipeline->shm_roi_zc[i] = NULL;
         }
     }
@@ -170,7 +173,7 @@ int pipeline_create(camera_pipeline_t* pipeline, int camera_index, int sensor_wi
     if (pipeline->camera_index == 1) {
         const char* const roi_names[] = {SHM_NAME_ROI_ZC_0, SHM_NAME_ROI_ZC_1};
         for (int i = 0; i < NUM_ROI_REGIONS; i++) {
-            pipeline->shm_roi_zc[i] = shm_roi_zc_create(roi_names[i]);
+            pipeline->shm_roi_zc[i] = shm_roi_zc_create(roi_names[i], &pipeline->roi_lock_fd[i]);
             if (!pipeline->shm_roi_zc[i]) {
                 LOG_ERROR(pipeline->log_module, "Failed to create ROI SHM[%d]: %s", i,
                           roi_names[i]);
@@ -286,11 +289,13 @@ static int auxiliary_timeout_ms(int64_t deadline_ns, int channels_remaining) {
 
 typedef enum { PREVIEW_YOLO, PREVIEW_MJPEG } preview_channel_t;
 
-static void publish_preview(camera_pipeline_t* pipeline, published_frames_t* frames,
-                            preview_channel_t channel, uint64_t frame_number,
-                            struct timespec timestamp, float brightness, int timeout_ms) {
+static const hbn_frame_info_t* publish_preview(camera_pipeline_t* pipeline,
+                                               published_frames_t* frames,
+                                               preview_channel_t channel, uint64_t frame_number,
+                                               struct timespec timestamp, float brightness,
+                                               int timeout_ms) {
     if (timeout_ms <= 0) {
-        return;
+        return NULL;
     }
     const bool is_yolo = channel == PREVIEW_YOLO;
     hbn_vnode_image_t* current = &frames->slots[frames->next];
@@ -301,7 +306,7 @@ static void publish_preview(camera_pipeline_t* pipeline, published_frames_t* fra
         if (frame_number % 30 == 0) {
             LOG_DEBUG(pipeline->log_module, "vio_get_frame_ch%d failed: %d", is_yolo ? 1 : 2, ret);
         }
-        return;
+        return NULL;
     }
 
     ZeroCopyFrame metadata = {
@@ -318,7 +323,8 @@ static void publish_preview(camera_pipeline_t* pipeline, published_frames_t* fra
 
     ZeroCopyFrameBuffer* shm = is_yolo ? pipeline->shm_yolo_zerocopy : pipeline->shm_mjpeg_zc;
     hbn_vnode_image_t* release = current;
-    if (shm_zerocopy_write(shm, &metadata) == 0) {
+    const bool published = shm_zerocopy_write(shm, &metadata) == 0;
+    if (published) {
         frames->next ^= 1;
         release = frames->has_published ? &frames->slots[frames->next] : NULL;
         frames->has_published = true;
@@ -338,10 +344,12 @@ static void publish_preview(camera_pipeline_t* pipeline, published_frames_t* fra
         else
             vio_release_frame_ch2(&pipeline->vio, release);
     }
+    return published ? &current->info : NULL;
 }
 
-static void publish_roi_frames(camera_pipeline_t* pipeline, uint64_t frame_number, float brightness,
-                               int64_t deadline_ns) {
+static void publish_roi_frames(camera_pipeline_t* pipeline, published_frames_t roi[],
+                               const hbn_frame_info_t* yolo_info, uint64_t frame_number,
+                               struct timespec timestamp, float brightness, int64_t deadline_ns) {
     for (int i = 0; i < NUM_ROI_REGIONS; i++) {
         if (pipeline->shm_roi_zc[i] == NULL)
             continue;
@@ -350,26 +358,42 @@ static void publish_roi_frames(camera_pipeline_t* pipeline, uint64_t frame_numbe
         if (timeout_ms == 0) {
             continue;
         }
-        hbn_vnode_image_t roi_frame = {0};
-        int roi_ret = vio_get_frame_roi(&pipeline->vio, i, &roi_frame, timeout_ms);
+        hbn_vnode_image_t* roi_frame = &roi[i].slots[roi[i].next];
+        memset(roi_frame, 0, sizeof(*roi_frame));
+        int roi_ret = vio_get_frame_roi(&pipeline->vio, i, roi_frame, timeout_ms);
         if (roi_ret == 0) {
+            // VSE channels dequeue independently. A delayed crop must never
+            // inherit a newer Ch1 publication's frame number and timestamp.
+            if (!yolo_info || roi_frame->info.frame_id != yolo_info->frame_id) {
+                vio_release_frame_roi(&pipeline->vio, i, roi_frame);
+                continue;
+            }
             if (frame_number == 0) {
                 LOG_DEBUG(pipeline->log_module, "ROI[%d]: %dx%d, planes=%d, share_id=[%d,%d]", i,
-                          roi_frame.buffer.width, roi_frame.buffer.height,
-                          roi_frame.buffer.plane_cnt, roi_frame.buffer.share_id[0],
-                          roi_frame.buffer.share_id[1]);
+                          roi_frame->buffer.width, roi_frame->buffer.height,
+                          roi_frame->buffer.plane_cnt, roi_frame->buffer.share_id[0],
+                          roi_frame->buffer.share_id[1]);
             }
 
             ZeroCopyFrame roi_zc = {0};
             roi_zc.frame_number = frame_number;
+            roi_zc.timestamp = timestamp;
             roi_zc.camera_id = pipeline->camera_index;
             roi_zc.brightness_avg = brightness;
-            fill_buffer_metadata(&roi_zc, &roi_frame.buffer);
+            fill_buffer_metadata(&roi_zc, &roi_frame->buffer);
 
+            // A busy reader holds the previous VSE buffer for its copy. Drop
+            // this candidate instead of stalling the main capture thread.
+            if (flock(pipeline->roi_lock_fd[i], LOCK_EX | LOCK_NB) != 0) {
+                vio_release_frame_roi(&pipeline->vio, i, roi_frame);
+                continue;
+            }
             shm_roi_zc_write(pipeline->shm_roi_zc[i], &roi_zc);
-
-            // ROI retains its existing immediate-release behavior.
-            vio_release_frame_roi(&pipeline->vio, i, &roi_frame);
+            roi[i].next ^= 1;
+            if (roi[i].has_published)
+                vio_release_frame_roi(&pipeline->vio, i, &roi[i].slots[roi[i].next]);
+            roi[i].has_published = true;
+            flock(pipeline->roi_lock_fd[i], LOCK_UN);
         } else if (frame_number % 30 == 0) {
             LOG_DEBUG(pipeline->log_module, "vio_get_frame_roi[%d] failed: %d", i, roi_ret);
         }
@@ -388,6 +412,7 @@ int pipeline_run(camera_pipeline_t* pipeline, const atomic_bool* running_flag) {
 
     published_frames_t yolo = {0};
     published_frames_t mjpeg = {0};
+    published_frames_t roi[NUM_ROI_REGIONS] = {0};
 
     // Night camera AWB flag: set after ISP has processed enough frames to
     // fully initialize its AWB algorithm. Setting too early gets overwritten.
@@ -473,12 +498,12 @@ int pipeline_run(camera_pipeline_t* pipeline, const atomic_bool* running_flag) {
         const bool night = pipeline->camera_index == 1;
         const int channel_count = 2 + (night ? NUM_ROI_REGIONS : 0);
         const int64_t deadline_ns = monotonic_ns() + AUX_FRAME_BUDGET_MS * 1000000;
-        publish_preview(pipeline, &yolo, PREVIEW_YOLO, frame_number, frame_timestamp,
-                        cached_brightness.brightness_avg,
-                        auxiliary_timeout_ms(deadline_ns, channel_count));
+        const hbn_frame_info_t* yolo_info = publish_preview(
+            pipeline, &yolo, PREVIEW_YOLO, frame_number, frame_timestamp,
+            cached_brightness.brightness_avg, auxiliary_timeout_ms(deadline_ns, channel_count));
         if (night) {
-            publish_roi_frames(pipeline, frame_number, cached_brightness.brightness_avg,
-                               deadline_ns);
+            publish_roi_frames(pipeline, roi, yolo_info, frame_number, frame_timestamp,
+                               cached_brightness.brightness_avg, deadline_ns);
         }
         publish_preview(pipeline, &mjpeg, PREVIEW_MJPEG, frame_number, frame_timestamp,
                         cached_brightness.brightness_avg, auxiliary_timeout_ms(deadline_ns, 1));
@@ -528,6 +553,22 @@ int pipeline_run(camera_pipeline_t* pipeline, const atomic_bool* running_flag) {
     }
     if (mjpeg.has_published) {
         vio_release_frame_ch2(&pipeline->vio, &mjpeg.slots[mjpeg.next ^ 1]);
+    }
+
+    for (int i = 0; i < NUM_ROI_REGIONS; i++) {
+        if (!roi[i].has_published)
+            continue;
+        int ret;
+        do {
+            ret = flock(pipeline->roi_lock_fd[i], LOCK_EX);
+        } while (ret < 0 && errno == EINTR);
+        if (ret < 0) {
+            LOG_ERROR(pipeline->log_module, "ROI[%d] shutdown lock failed: %s", i, strerror(errno));
+            continue;
+        }
+        pipeline->shm_roi_zc[i]->frame.version = 0;
+        vio_release_frame_roi(&pipeline->vio, i, &roi[i].slots[roi[i].next ^ 1]);
+        flock(pipeline->roi_lock_fd[i], LOCK_UN);
     }
 
     // Final statistics

@@ -38,6 +38,7 @@ sys.path.insert(0, str(DETECTOR_DIR))
 
 from real_shared_memory import (  # noqa: E402
     DetectionWriter,
+    ZeroCopyFrame,
     ZeroCopySharedMemory,
     SHM_NAME_YOLO_ZC,
     open_roi_readers,
@@ -441,6 +442,7 @@ class YoloDetectorDaemon:
 
         # Focus crop state
         self._focus_crop_enabled: bool = True
+        self._focus_motion_bbox: DetBbox | None = None
         self._motion_roi_idx: int = -1  # which ROI had motion (-1=none/both)
         self._roi_grids: dict[str, list[list[float]]] = {}  # per-ROI heatmap grids
 
@@ -551,6 +553,12 @@ class YoloDetectorDaemon:
         self._day_last_pet_bbox = None
         self._day_pet_seen_at = 0.0
 
+    @property
+    def _camera_score_threshold(self) -> float:
+        if self.active_camera == 1:
+            return max(0.25, self.score_threshold - 0.15)
+        return self.score_threshold
+
     def _update_adaptive_threshold(self, has_pet: bool) -> None:
         """Lower score_threshold progressively during continuous pet detection."""
         assert self.detector is not None
@@ -567,8 +575,7 @@ class YoloDetectorDaemon:
                 self._pet_continuous_since = 0.0
                 self._pet_last_seen = 0.0
                 if self._adaptive_th_active:
-                    self.detector.score_threshold = self.score_threshold
-                    self.detector.conf_thres_raw = -np.log(1 / self.score_threshold - 1)
+                    self.detector.score_threshold = self._camera_score_threshold
                     self._adaptive_th_active = False
                 return
 
@@ -585,10 +592,10 @@ class YoloDetectorDaemon:
         else:
             return
 
-        new_th = max(_ADAPTIVE_FLOOR, self.score_threshold - reduction)
+        baseline = self._camera_score_threshold
+        new_th = min(baseline, max(_ADAPTIVE_FLOOR, baseline - reduction))
         if self.detector.score_threshold != new_th:
             self.detector.score_threshold = new_th
-            self.detector.conf_thres_raw = -np.log(1 / new_th - 1)
             self._adaptive_th_active = True
 
     def _reset_adaptive_threshold(self) -> None:
@@ -596,10 +603,8 @@ class YoloDetectorDaemon:
         assert self.detector is not None
         self._pet_continuous_since = 0.0
         self._pet_last_seen = 0.0
-        if self._adaptive_th_active:
-            self.detector.score_threshold = self.score_threshold
-            self.detector.conf_thres_raw = -np.log(1 / self.score_threshold - 1)
-            self._adaptive_th_active = False
+        self.detector.score_threshold = self._camera_score_threshold
+        self._adaptive_th_active = False
 
     @staticmethod
     def _crop_nv12_to_640(
@@ -785,7 +790,6 @@ class YoloDetectorDaemon:
         existing comic images via its photo serve API.
 
         Shares the same YoloDetector instance as the main SHM loop.
-        BPU inference is naturally serialized by the GIL.
         """
         import json
         from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -808,7 +812,11 @@ class YoloDetectorDaemon:
                     length = int(self.headers.get("Content-Length", 0))
                     body = json.loads(self.rfile.read(length))
                     image_url = body["image_url"]
-                    req_threshold: float | None = body.get("score_threshold")
+                    req_threshold = body.get("score_threshold")
+                    if req_threshold is not None:
+                        req_threshold = float(req_threshold)
+                        if not 0 <= req_threshold <= 1:
+                            raise ValueError("score_threshold must be between 0 and 1")
                 except (json.JSONDecodeError, KeyError, Exception) as e:
                     self.send_error(400, str(e))
                     return
@@ -826,21 +834,12 @@ class YoloDetectorDaemon:
                     nv12, orig_w, orig_h, scale, pad_x, pad_y = jpeg_to_yolo_nv12(
                         jpeg_bytes
                     )
-                    # Temporarily override score threshold if requested
-                    orig_threshold = detector.score_threshold
-                    if req_threshold is not None:
-                        detector.score_threshold = float(req_threshold)
-                        detector.conf_thres_raw = -np.log(
-                            1 / detector.score_threshold - 1
-                        )
-                    detections = detector.detect_nv12_readonly(nv12, 640, 640)
-                    if req_threshold is not None:
-                        detector.score_threshold = orig_threshold
-                        detector.conf_thres_raw = -np.log(
-                            1 / detector.score_threshold - 1
-                        )
+                    threshold = detector.score_threshold if req_threshold is None else req_threshold
+                    detections = detector.detect_nv12_readonly(
+                        nv12, 640, 640, score_threshold=threshold
+                    )
                     logger.info(
-                        f"[detect] {orig_w}x{orig_h} scale={scale:.4f} pad=({pad_x},{pad_y}) th={req_threshold or orig_threshold} dets={len(detections)}"
+                        f"[detect] {orig_w}x{orig_h} scale={scale:.4f} pad=({pad_x},{pad_y}) th={threshold} dets={len(detections)}"
                     )
 
                     # Map bbox from 640x640 letterbox back to original image coords
@@ -1231,6 +1230,33 @@ class YoloDetectorDaemon:
         except Exception as _e:
             logger.warning(f"Feeding frame save failed: {_e}")
 
+    @staticmethod
+    def _read_matching_roi(
+        reader: ZeroCopySharedMemory, main: ZeroCopyFrame, deadline: float
+    ) -> tuple[ZeroCopyFrame, np.ndarray] | None:
+        """Copy one matching publication while capture still owns its VSE slot."""
+        while True:
+            with reader.locked_roi_frame() as roi:
+                if roi is not None and roi.camera_id == main.camera_id:
+                    if (roi.frame_number, roi.timestamp_sec) == (main.frame_number, main.timestamp_sec):
+                        try:
+                            y, uv, handle = import_nv12_graph_buf(roi.hb_mem_buf_data, roi.plane_size)
+                            try:
+                                data = np.concatenate((y[:roi.width * roi.height], uv))
+                            finally:
+                                handle.release()
+                            return roi, data
+                        except Exception as exc:
+                            logger.warning(f"VSE ROI import failed: {exc}")
+                            return None
+                    if roi.timestamp_sec > main.timestamp_sec:
+                        return None  # The requested publication has already been replaced.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            # The producer may have posted while still holding the exclusive lock.
+            reader.wait_for_frame(timeout_sec=min(remaining, 0.002))
+
     def _run_night_iteration(
         self,
         nv12_data: np.ndarray,
@@ -1252,148 +1278,148 @@ class YoloDetectorDaemon:
         motion_detected_this_frame = False
         _y_denoised_for_base = None
         _rkey_for_base = ""
+        self._motion_bboxes.clear()
+        motion_roi_idx = fp & 1
+        # Fetch the motion ROI first. Read additional ROIs only when YOLO is due.
+        deadline = time.monotonic() + 0.02
+        motion_snapshot = None
         if vse_active:
-            motion_roi_idx = fp & 1
-            motion_reader = self.roi_readers[motion_roi_idx]
-            if motion_reader.wait_for_frame(timeout_sec=0.02):
-                mf = motion_reader.get_frame()
-                if mf is not None:
-                    try:
-                        m_y_arr, _, m_hb_buf = import_nv12_graph_buf(
-                            raw_buf_data=mf.hb_mem_buf_data,
-                            expected_plane_sizes=mf.plane_size,
+            motion_snapshot = self._read_matching_roi(
+                self.roi_readers[motion_roi_idx], zc_frame, deadline
+            )
+            if motion_snapshot is not None:
+                mf, m_nv12 = motion_snapshot
+                try:
+                    m_y_size = mf.width * mf.height
+                    y_plane = m_nv12[:m_y_size].reshape(mf.height, mf.width)
+                    # ROI 0: direct 480×480 center crop from 640×640 VSE output.
+                    # cv2 functions accept strided numpy views via cv::Mat strides,
+                    # so no copy is needed — the slice is passed as-is.
+                    # ROI 1: resize 640×640 → 320×320 (960px sensor crop needs scale).
+                    rkey = f"roi{motion_roi_idx}"
+                    if motion_roi_idx == 0:
+                        _crop_size = 480
+                        _crop_x0 = (mf.width - _crop_size) // 2   # = 80
+                        _crop_y0 = (mf.height - _crop_size) // 2  # = 80
+                        y_small = cv2.medianBlur(
+                            y_plane[
+                                _crop_y0 : _crop_y0 + _crop_size,
+                                _crop_x0 : _crop_x0 + _crop_size,
+                            ],
+                            3,
                         )
-                        m_y_size = mf.width * mf.height
-                        y_plane = m_y_arr[:m_y_size].reshape(mf.height, mf.width)
+                        small_size = _crop_size
+                    else:
+                        y_small = cv2.resize(
+                            cv2.medianBlur(y_plane, 3),
+                            (320, 320),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                        small_size = 320
+                        _crop_x0 = _crop_y0 = 0  # unused for roi1
 
-                        # ROI 0: direct 480×480 center crop from 640×640 VSE output.
-                        # cv2 functions accept strided numpy views via cv::Mat strides,
-                        # so no copy is needed — the slice is passed as-is.
-                        # ROI 1: resize 640×640 → 320×320 (960px sensor crop needs scale).
-                        rkey = f"roi{motion_roi_idx}"
+                    _y_denoised_for_base = y_small
+                    _rkey_for_base = rkey
+
+                    # ── frame_diff ──
+                    if rkey in self._prev_roi_small:
+                        if rkey not in self._diff_acc:
+                            self._diff_acc[rkey] = np.zeros(
+                                (small_size, small_size), dtype=np.uint16
+                            )
+                        blobs = night_motion.detect_motion(
+                            y_small,
+                            self._prev_roi_small[rkey],
+                            self._diff_acc[rkey],
+                            roi_index=motion_roi_idx,
+                            roi_region=self.VSE_ROI_REGIONS[motion_roi_idx],
+                            small_size=small_size,
+                            crop_x0=_crop_x0,
+                            crop_y0=_crop_y0,
+                        )
+                        if blobs:
+                            motion_detected_this_frame = True
+                        for _blob in blobs:
+                            self._motion_bboxes.append(
+                                DetDict(
+                                    class_name=DetectionClass.MOTION,
+                                    confidence=_blob.confidence,
+                                    bbox=DetBbox(
+                                        x=_blob.x, y=_blob.y, w=_blob.w, h=_blob.h
+                                    ),
+                                )
+                            )
+                        if len(self._motion_bboxes) > 10:
+                            self._motion_bboxes = self._motion_bboxes[-5:]
+                    # ── base_diff ──
+                    _base_u8 = self._base_images.base_u8(rkey)
+                    if _base_u8 is not None:
+                        bd = night_motion.base_diff(
+                            y_small,
+                            _base_u8,
+                            night_motion.BaseDiffParams(
+                                noise_floor=self.BASE_NOISE_FLOOR
+                            ),
+                        )
+                        nz_ratio = bd.nz_ratio
+                        if nz_ratio > self.BASE_MOTION_THRESH:
+                            motion_detected_this_frame = True
                         if motion_roi_idx == 0:
-                            _crop_size = 480
-                            _crop_x0 = (mf.width - _crop_size) // 2   # = 80
-                            _crop_y0 = (mf.height - _crop_size) // 2  # = 80
-                            y_small = cv2.medianBlur(
-                                y_plane[
-                                    _crop_y0 : _crop_y0 + _crop_size,
-                                    _crop_x0 : _crop_x0 + _crop_size,
-                                ],
-                                3,
+                            self._feeding_base_nz = nz_ratio
+                        if fp % 300 == 0:
+                            logger.info(
+                                f"base_diff {rkey}: nz={nz_ratio:.4f} "
+                                f"floor={self.BASE_NOISE_FLOOR} "
+                                f"base_quiet={self._base_quiet_frames}"
                             )
-                            small_size = _crop_size
-                        else:
-                            y_small = cv2.resize(
-                                cv2.medianBlur(y_plane, 3),
-                                (320, 320),
-                                interpolation=cv2.INTER_AREA,
-                            )
-                            small_size = 320
-                            _crop_x0 = _crop_y0 = 0  # unused for roi1
-
-                        _y_denoised_for_base = y_small
-                        _rkey_for_base = rkey
-
-                        # ── frame_diff ──
-                        if rkey in self._prev_roi_small:
-                            if rkey not in self._diff_acc:
-                                self._diff_acc[rkey] = np.zeros(
-                                    (small_size, small_size), dtype=np.uint16
+                        # 16x16 heatmap grid for web UI
+                        self._roi_grids[rkey] = night_motion.heatmap_grid(bd.raw)
+                        if fp % 10 == 0:  # ~3fps instead of 30fps
+                            try:
+                                grid_size = night_motion.HEATMAP_GRID_SIZE
+                                g0 = self._roi_grids.get(
+                                    "roi0", [[0.0] * grid_size] * grid_size
                                 )
-                            blobs = night_motion.detect_motion(
-                                y_small,
-                                self._prev_roi_small[rkey],
-                                self._diff_acc[rkey],
-                                roi_index=motion_roi_idx,
-                                roi_region=self.VSE_ROI_REGIONS[motion_roi_idx],
-                                small_size=small_size,
-                                crop_x0=_crop_x0,
-                                crop_y0=_crop_y0,
-                            )
-                            if blobs:
-                                motion_detected_this_frame = True
-                            for _blob in blobs:
-                                self._motion_bboxes.append(
-                                    DetDict(
-                                        class_name=DetectionClass.MOTION,
-                                        confidence=_blob.confidence,
-                                        bbox=DetBbox(
-                                            x=_blob.x, y=_blob.y, w=_blob.w, h=_blob.h
+                                g1 = self._roi_grids.get(
+                                    "roi1", [[0.0] * grid_size] * grid_size
+                                )
+                                combined = [g0[r] + g1[r] for r in range(grid_size)]
+                                _json_str = json.dumps(
+                                    {
+                                        "grid": combined,
+                                        "rows": grid_size,
+                                        "cols": grid_size * 2,
+                                        "base_valid": True,
+                                        "quiet_frames": self._quiet_frames,
+                                        "base_quiet_frames": self._base_quiet_frames,
+                                        "score_threshold": round(
+                                            self.detector.score_threshold, 3
                                         ),
-                                    )
+                                        "roi_rects": self._grid_roi_rects,
+                                    }
                                 )
-                            if len(self._motion_bboxes) > 10:
-                                self._motion_bboxes = self._motion_bboxes[-5:]
-                        # ── base_diff ──
-                        _base_u8 = self._base_images.base_u8(rkey)
-                        if _base_u8 is not None:
-                            bd = night_motion.base_diff(
-                                y_small,
-                                _base_u8,
-                                night_motion.BaseDiffParams(
-                                    noise_floor=self.BASE_NOISE_FLOOR
-                                ),
-                            )
-                            nz_ratio = bd.nz_ratio
-                            if nz_ratio > self.BASE_MOTION_THRESH:
-                                motion_detected_this_frame = True
-                            if motion_roi_idx == 0:
-                                self._feeding_base_nz = nz_ratio
-                            if fp % 300 == 0:
-                                logger.info(
-                                    f"base_diff {rkey}: nz={nz_ratio:.4f} "
-                                    f"floor={self.BASE_NOISE_FLOOR} "
-                                    f"base_quiet={self._base_quiet_frames}"
+                                with open(
+                                    "/tmp/base_diff_grid.json.tmp", "w"
+                                ) as _f:
+                                    _f.write(_json_str)
+                                Path("/tmp/base_diff_grid.json.tmp").replace(
+                                    "/tmp/base_diff_grid.json"
                                 )
-                            # 16x16 heatmap grid for web UI
-                            self._roi_grids[rkey] = night_motion.heatmap_grid(bd.raw)
-                            if fp % 10 == 0:  # ~3fps instead of 30fps
-                                try:
-                                    grid_size = night_motion.HEATMAP_GRID_SIZE
-                                    g0 = self._roi_grids.get(
-                                        "roi0", [[0.0] * grid_size] * grid_size
-                                    )
-                                    g1 = self._roi_grids.get(
-                                        "roi1", [[0.0] * grid_size] * grid_size
-                                    )
-                                    combined = [g0[r] + g1[r] for r in range(grid_size)]
-                                    _json_str = json.dumps(
-                                        {
-                                            "grid": combined,
-                                            "rows": grid_size,
-                                            "cols": grid_size * 2,
-                                            "base_valid": True,
-                                            "quiet_frames": self._quiet_frames,
-                                            "base_quiet_frames": self._base_quiet_frames,
-                                            "score_threshold": round(
-                                                self.detector.score_threshold, 3
-                                            ),
-                                            "roi_rects": self._grid_roi_rects,
-                                        }
-                                    )
-                                    with open(
-                                        "/tmp/base_diff_grid.json.tmp", "w"
-                                    ) as _f:
-                                        _f.write(_json_str)
-                                    Path("/tmp/base_diff_grid.json.tmp").replace(
-                                        "/tmp/base_diff_grid.json"
-                                    )
-                                except Exception:
-                                    pass
-                                except Exception:
-                                    pass
+                            except Exception:
+                                pass
+                            except Exception:
+                                pass
 
-                        self._prev_roi_small[rkey] = y_small
-                        m_hb_buf.release()
-                    except Exception as e:
-                        logger.warning(
-                            f"Motion ROI read failed (roi={motion_roi_idx}): {e}"
-                        )
+                    self._prev_roi_small[rkey] = y_small
+                except Exception as e:
+                    logger.warning(f"Motion ROI read failed (roi={motion_roi_idx}): {e}")
 
         # Track which ROI had motion
         if motion_detected_this_frame and vse_active:
-            self._motion_roi_idx = motion_roi_idx  # type: ignore[possibly-undefined]
+            self._motion_roi_idx = motion_roi_idx
+            self._focus_motion_bbox = None
+            if self._motion_bboxes:
+                self._focus_motion_bbox = max(self._motion_bboxes, key=lambda d: d.bbox.w * d.bbox.h).bbox
         elif not motion_detected_this_frame and self.motion_cooldown <= 1:
             self._motion_roi_idx = -1
 
@@ -1455,13 +1481,13 @@ class YoloDetectorDaemon:
             )
 
         all_yolo_dicts: list[DetDict] = []
-        roi_hb_bufs: list[object] = []
+        complete_yolo = False
 
         use_focus_crop = (
             run_yolo
             and self._focus_crop_enabled
             and self._motion_roi_idx >= 0
-            and len(self._motion_bboxes) > 0
+            and self._focus_motion_bbox is not None
         )
 
         if run_yolo:
@@ -1474,32 +1500,22 @@ class YoloDetectorDaemon:
                 else list(range(len(self.roi_readers)))
             )
 
+            snapshots = {}
+            # Snapshot all required inputs before the first inference can outlast the slot.
             for roi_idx in roi_indices:
-                roi_reader = self.roi_readers[roi_idx]
-                roi_hb_buf = None
-                if not roi_reader.wait_for_frame(timeout_sec=0.05):
-                    logger.debug(f"VSE ROI SHM timeout (roi={roi_idx})")
-                    continue
-                roi_frame = roi_reader.get_frame()
-                if roi_frame is None:
-                    continue
-                try:
-                    roi_y_arr, roi_uv_arr, roi_hb_buf = import_nv12_graph_buf(
-                        raw_buf_data=roi_frame.hb_mem_buf_data,
-                        expected_plane_sizes=roi_frame.plane_size,
-                    )
-                    roi_hb_bufs.append(roi_hb_buf)
-                except Exception as e:
-                    logger.warning(f"VSE ROI SHM import failed (roi={roi_idx}): {e}")
-                    if roi_hb_buf is not None:
-                        roi_hb_buf.release()
-                    continue
-
-                roi_y_size = roi_frame.width * roi_frame.height
-                if len(roi_y_arr) == roi_y_size + len(roi_uv_arr):
-                    roi_nv12 = roi_y_arr
+                if roi_idx == motion_roi_idx:
+                    snapshot = motion_snapshot
                 else:
-                    roi_nv12 = np.concatenate([roi_y_arr, roi_uv_arr])
+                    snapshot = self._read_matching_roi(
+                        self.roi_readers[roi_idx], zc_frame, deadline
+                    )
+                if snapshot is not None:
+                    snapshots[roi_idx] = snapshot
+            complete_yolo = len(snapshots) == len(roi_indices)
+            for roi_idx in roi_indices:
+                if roi_idx not in snapshots:
+                    continue
+                roi_frame, roi_nv12 = snapshots[roi_idx]
                 detections = self.detector.detect_nv12(
                     nv12_data=roi_nv12,
                     width=roi_frame.width,
@@ -1530,13 +1546,11 @@ class YoloDetectorDaemon:
             # ── Focus crop: YOLO on Ch1 crop centered on motion ──
             if use_focus_crop:
                 try:
-                    best_bbox = max(
-                        self._motion_bboxes,
-                        key=lambda d: d.bbox.w * d.bbox.h,
-                    )
-                    mcx = best_bbox.bbox.x + best_bbox.bbox.w // 2
-                    mcy = best_bbox.bbox.y + best_bbox.bbox.h // 2
-                    motion_size = max(best_bbox.bbox.w, best_bbox.bbox.h)
+                    best_bbox = self._focus_motion_bbox
+                    assert best_bbox is not None
+                    mcx = best_bbox.x + best_bbox.w // 2
+                    mcy = best_bbox.y + best_bbox.h // 2
+                    motion_size = max(best_bbox.w, best_bbox.h)
                     crop_size = min(720, max(360, int(motion_size * 1.5))) & ~1
 
                     fc_nv12, fc_x, fc_y, fc_sz = self._crop_nv12_to_640(
@@ -1577,10 +1591,8 @@ class YoloDetectorDaemon:
                         f"det={fc_classes}"
                     )
                 except Exception as e:
+                    complete_yolo = False
                     logger.debug(f"Focus crop failed: {e}")
-
-            for buf in roi_hb_bufs:
-                buf.release()  # type: ignore[attr-defined]
 
         if run_yolo:
             merged_yolo = apply_cross_roi_nms(all_yolo_dicts, iou_threshold=0.5)
@@ -1653,7 +1665,7 @@ class YoloDetectorDaemon:
                 detection_dicts = []
 
         # Adaptive threshold
-        if run_yolo:
+        if complete_yolo:
             has_pet_any = any(d.class_name < PET_BOUNDARY for d in detection_dicts)
             self._update_adaptive_threshold(has_pet_any)
 
@@ -1702,6 +1714,8 @@ class YoloDetectorDaemon:
         assert self.detector is not None
         camera_id = zc_frame.camera_id  # type: ignore[attr-defined]
         if camera_id != self.active_camera:
+            self.active_camera = camera_id
+            self._reset_adaptive_threshold()
             if camera_id == 0:  # Day: 640x360 → 1280x720
                 self.scale_x = 2.0
                 self.scale_y = 2.0
@@ -1710,7 +1724,6 @@ class YoloDetectorDaemon:
                 self.roi_enabled = False
                 self.roi_index = 0
                 self.detection_cache = []
-                self.detector.score_threshold = self.score_threshold
                 logger.debug(
                     f"Camera switched to {camera_id} [day camera letterbox mode]"
                 )
@@ -1721,7 +1734,6 @@ class YoloDetectorDaemon:
                 self.night_roi_regions = self.detector.get_roi_regions_720p()
                 self.roi_enabled = False
                 self.roi_index = 0
-                self.detector.score_threshold = max(0.25, self.score_threshold - 0.15)
                 self._open_roi_readers()
                 active_roi_count = len(self.roi_readers)
                 self.detection_cache = [[] for _ in range(active_roi_count)]
@@ -1729,14 +1741,16 @@ class YoloDetectorDaemon:
                     f"Camera switched to {camera_id} [night ROI mode: {active_roi_count} VSE regions, score_th={self.detector.score_threshold:.2f}]"
                 )
 
-            self.active_camera = camera_id
-            self._reset_adaptive_threshold()
             self.detector.clahe_enabled = self.active_camera == 1
             self.detector.clahe_frequency = 6 if self.active_camera == 1 else 1
             if self.active_camera == 0:
                 self.detector.clear_clahe_cache()
             self._base_images.reset()
             self._quiet_frames = 0
+            self._motion_roi_idx = -1
+            self._focus_motion_bbox = None
+            self.motion_cooldown = 0
+            self._roi_has_motion = False
             self._prev_roi_small.clear()
             self._diff_acc.clear()
             self._reset_day_motion()
@@ -1749,7 +1763,6 @@ class YoloDetectorDaemon:
             else:
                 self.scale_x = 1.0
                 self.scale_y = 1.0
-                self.detector.score_threshold = max(0.25, self.score_threshold - 0.15)
             logger.debug(
                 f"Initial scale for camera {camera_id}: ({self.scale_x:.3f}, {self.scale_y:.3f}), score_th={self.detector.score_threshold}"
             )
@@ -1793,6 +1806,7 @@ class YoloDetectorDaemon:
         """
         import numpy as np
 
+        last_publication = None
         while self.running:
             # Idle throttle — night mode only, no hb_mem held during sleep
             if self.night_roi_mode and self._quiet_frames >= self.IDLE_TIER1_FRAMES:
@@ -1813,6 +1827,12 @@ class YoloDetectorDaemon:
 
             zc_frame = active_zc.get_frame()
             if zc_frame is None:
+                continue
+
+            # A counting semaphore can retain credits for overwritten slots.
+            # Equality accepts both version wraparound and capture restarts.
+            publication = (zc_frame.camera_id, zc_frame.version, zc_frame.frame_number, zc_frame.timestamp_sec)
+            if publication == last_publication:
                 continue
 
             if zc_frame.plane_cnt != 2:
@@ -1844,6 +1864,7 @@ class YoloDetectorDaemon:
                     hb_mem_buffer.release()
                 continue
 
+            last_publication = publication
             yield FrameData(zc_frame, nv12_data, hb_mem_buffer)
 
     def run(self) -> int:

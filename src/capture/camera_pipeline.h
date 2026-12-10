@@ -45,6 +45,7 @@ typedef struct {
 
     // Night camera ROI SHM (NULL for day camera)
     ZeroCopyFrameBuffer* shm_roi_zc[NUM_ROI_REGIONS];
+    int roi_lock_fd[NUM_ROI_REGIONS];
 
     // Shared state (same process, no SHM needed)
     const _Atomic int* active_camera; // written by switcher thread, read here

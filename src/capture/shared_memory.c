@@ -13,6 +13,7 @@
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -163,16 +164,31 @@ int shm_zerocopy_write(ZeroCopyFrameBuffer* shm, const ZeroCopyFrame* frame) {
 // Reuses ZeroCopyFrameBuffer — identical layout to YOLO/MJPEG zero-copy.
 // ============================================================================
 
-ZeroCopyFrameBuffer* shm_roi_zc_create(const char* shm_name) {
-    bool created_new = false;
-    ZeroCopyFrameBuffer* shm = (ZeroCopyFrameBuffer*)shm_create_or_open_ex(
-        shm_name, sizeof(ZeroCopyFrameBuffer), true, &created_new);
-    if (shm && created_new) {
-        sem_init(&shm->new_frame_sem, 1, 0);
-        shm->frame.version = 0;
-        LOG_INFO("SharedMemory", "ROI zero-copy SHM created: %s (%zu bytes)", shm_name,
-                 sizeof(ZeroCopyFrameBuffer));
+ZeroCopyFrameBuffer* shm_roi_zc_create(const char* shm_name, int* lock_fd) {
+    int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    if (flock(fd, LOCK_EX) || fstat(fd, &st) || ftruncate(fd, sizeof(ZeroCopyFrameBuffer))) {
+        close(fd);
+        return NULL;
     }
+    ZeroCopyFrameBuffer* shm = mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (shm == MAP_FAILED) {
+        close(fd);
+        return NULL;
+    }
+    // The consumer waits outside the reader lock. Preserve a surviving semaphore
+    // on restart and initialize a newly created mapping.
+    if (st.st_size == 0 && sem_init(&shm->new_frame_sem, 1, 0) != 0) {
+        munmap(shm, sizeof(*shm));
+        shm_unlink(shm_name);
+        close(fd);
+        return NULL;
+    }
+    shm->frame.version = 0;
+    *lock_fd = fd;
+    flock(fd, LOCK_UN);
     return shm;
 }
 
@@ -186,7 +202,7 @@ ZeroCopyFrameBuffer* shm_roi_zc_open(const char* shm_name) {
 
 void shm_roi_zc_destroy(ZeroCopyFrameBuffer* shm, const char* shm_name) {
     if (shm) {
-        sem_destroy(&shm->new_frame_sem);
+        // Existing readers can still have the unlinked mapping open.
         munmap(shm, sizeof(ZeroCopyFrameBuffer));
         shm_unlink(shm_name);
     }
@@ -198,7 +214,10 @@ int shm_roi_zc_write(ZeroCopyFrameBuffer* shm, const ZeroCopyFrame* frame) {
     const uint32_t ver = __atomic_load_n(&shm->frame.version, __ATOMIC_ACQUIRE);
     memcpy(&shm->frame, frame, sizeof(ZeroCopyFrame));
     __atomic_store_n(&shm->frame.version, ver + 1, __ATOMIC_RELEASE);
-    sem_post(&shm->new_frame_sem);
+    // Readers sample the latest slot, so only one pending wakeup is useful.
+    int pending;
+    if (sem_getvalue(&shm->new_frame_sem, &pending) == 0 && pending == 0)
+        sem_post(&shm->new_frame_sem);
     return 0;
 }
 
