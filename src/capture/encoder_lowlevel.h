@@ -74,15 +74,12 @@ typedef struct {
     encoder_stats_t stats;              // VPU encoder statistics
 } encoder_output_t;
 
-/**
- * Encode one NV12 frame to H.265 (zero-copy output)
- *
- * Encodes the frame and returns the VPU output buffer info.
- * Caller MUST call encoder_release_output() after consumer is done.
- */
-int encoder_encode_frame_zerocopy(encoder_context_t* ctx, const uint8_t* nv12_y,
-                                  const uint8_t* nv12_uv, size_t y_size, size_t uv_size,
-                                  int timeout_ms, encoder_output_t* out);
+// Copy NV12 into a VPU-owned buffer and submit it. The source is no longer needed on return.
+int encoder_submit_nv12(encoder_context_t* ctx, const uint8_t* nv12_y, const uint8_t* nv12_uv,
+                        size_t y_size, size_t uv_size, int timeout_ms);
+
+// Dequeue the encoded output. A successful call transfers the buffer to the caller.
+int encoder_receive_output(encoder_context_t* ctx, encoder_output_t* out, int timeout_ms);
 
 /**
  * Release VPU output buffer after consumer has read the data

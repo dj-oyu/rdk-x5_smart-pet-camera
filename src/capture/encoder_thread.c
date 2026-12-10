@@ -11,16 +11,21 @@
 #include <string.h>
 
 static void encode_frame(encoder_thread_t* ctx, encoder_frame_t* frame) {
-    // Encode FIRST, then release prev (so SHM always has valid share_id)
-    encoder_output_t enc_out = {0};
-    int ret = encoder_encode_frame_zerocopy(
-        ctx->encoder, (const uint8_t*)frame->vse_frame.buffer.virt_addr[0],
-        (const uint8_t*)frame->vse_frame.buffer.virt_addr[1], frame->vse_frame.buffer.size[0],
-        frame->vse_frame.buffer.size[1], 2000, &enc_out);
+    const int timeout_ms = 2000;
+    const hb_mem_graphic_buf_t* buffer = &frame->vse_frame.buffer;
+    int ret = encoder_submit_nv12(ctx->encoder, (const uint8_t*)buffer->virt_addr[0],
+                                  (const uint8_t*)buffer->virt_addr[1], buffer->size[0],
+                                  buffer->size[1], timeout_ms);
 
-    // Release VSE frame (input side, always release)
+    // VPU now owns the input copy. Return the VSE buffer even if submission failed.
     hbn_vnode_releaseframe(ctx->vse_handle, 0, &frame->vse_frame);
+    if (ret != 0) {
+        LOG_WARN("EncoderThread", "Input submission failed: %d", ret);
+        return;
+    }
 
+    encoder_output_t enc_out;
+    ret = encoder_receive_output(ctx->encoder, &enc_out, timeout_ms);
     if (ret == 0 && enc_out.vir_ptr && enc_out.data_size > 0) {
         if (ctx->shm_h265_zc) {
             H265ZeroCopyFrame zc = {

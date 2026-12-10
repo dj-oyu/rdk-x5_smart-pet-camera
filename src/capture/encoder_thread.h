@@ -22,7 +22,7 @@
  * Frame data for encoder queue
  */
 typedef struct {
-    // VSE frame held until encoding completes (eliminates pool buffer memcpy)
+    // VSE frame held until its NV12 planes are copied into the VPU input buffer
     hbn_vnode_image_t vse_frame; // VSE output frame (virt_addr used for encoding)
 
     // Metadata
