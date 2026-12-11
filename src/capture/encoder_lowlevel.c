@@ -41,7 +41,8 @@ static int start_codec(encoder_context_t* ctx, bool external) {
     const int width = ctx->width;
     const int height = ctx->height;
     const int fps = ctx->fps;
-    const int bitrate = ctx->bitrate;
+    // The CLI is in bits per second. The H.265 rate controller takes kilobits per second.
+    const int bitrate_kbps = ctx->bitrate > 0 ? (ctx->bitrate - 1) / 1000 + 1 : 0;
 
     media_codec_context_t* const encoder = &ctx->codec_ctx;
 
@@ -75,7 +76,7 @@ static int start_codec(encoder_context_t* ctx, bool external) {
     encoder->video_enc_params.rc_params.mode = MC_AV_RC_MODE_H265CBR;
     encoder->video_enc_params.rc_params.h265_cbr_params.intra_period = fps;
     encoder->video_enc_params.rc_params.h265_cbr_params.intra_qp = 30;
-    encoder->video_enc_params.rc_params.h265_cbr_params.bit_rate = bitrate;
+    encoder->video_enc_params.rc_params.h265_cbr_params.bit_rate = bitrate_kbps;
     encoder->video_enc_params.rc_params.h265_cbr_params.frame_rate = fps;
     encoder->video_enc_params.rc_params.h265_cbr_params.initial_rc_qp = 20;
     encoder->video_enc_params.rc_params.h265_cbr_params.vbv_buffer_size = 20;
@@ -127,7 +128,7 @@ static int start_codec(encoder_context_t* ctx, bool external) {
     ctx->started = true;
     ctx->external_input = external;
     LOG_INFO("Encoder", "Camera %d H.265 %dx%d@%dfps, %dkbps, %s input", ctx->camera_index, width,
-             height, fps, bitrate / 1000, external ? "external" : "copied");
+             height, fps, bitrate_kbps, external ? "external" : "copied");
     return 0;
 }
 
