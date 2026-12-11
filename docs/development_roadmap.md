@@ -95,7 +95,7 @@ graph TD
 **完了日**: 2026-03-21 (H.265) / 2026-02-04 (Recording)
 
 ### H.265移行 (HW offload Phase 1)
-- hb_mm_mc VPUエンコーダ (昼600 kbps、夜750 kbpsを目標とするCBR)
+- hb_mm_mc VPUエンコーダ (600kbps default / 700kbps hard limit, CBR)
 - pion/webrtc v4 H.265パススルー (VPS/SPS/PPS caching)
 - Camera switch warmup: 15フレーム (GOP=14でkeyframe保証)
 - 詳細: `docs/hw-offload-roadmap.md`

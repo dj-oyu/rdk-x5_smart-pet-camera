@@ -29,7 +29,7 @@ graph TB
         SSESRV["SSE endpoint<br/>:8082/api/night-assist<br/>/detections/stream"]
     end
     ENC -->|"camera_id==1"| RELAY
-    RELAY -->|"H.265 Annex B<br/>TCP (目標750 kbps)"| FFMPEG
+    RELAY -->|"H.265 Annex B<br/>600kbps TCP"| FFMPEG
     FFMPEG --> AYOLO
     AYOLO --> SSESRV
     SSESRV -->|"SSE"| SSECLI
@@ -44,7 +44,7 @@ graph TB
 
 | 選択 | 理由 |
 |------|------|
-| H.265 TCP (not MJPEG) | MJPEGはオーバーレイ焼込済でYOLO不適。H.265はオーバーレイ前の映像を中継 |
+| H.265 TCP (not MJPEG) | MJPEGはオーバーレイ焼込済でYOLO不適。H.265は600kbps (MJPEG比1/25) |
 | C実装TCP relay (not Go) | encoder_thread内でVPUバッファ直接write。追加memcpyゼロ。VPS/SPS/PPSキャッシュ不要(シンプル) |
 | SSE (not HTTP POST) | 持続接続。検出頻度変更に透過的に対応 |
 | カメラモード通知なし | TCP relay が camera_id==1 のみ送出。フレーム到着=night, 停止=day |
@@ -61,7 +61,7 @@ graph TB
 | 項目 | 値 |
 |------|---|
 | フォーマット | H.265 Annex B (start code delimited NAL units) |
-| ビットレート | 目標750 kbps (CBR) |
+| ビットレート | 600 kbps (CBR) |
 | 解像度 | 1280x720 |
 | FPS | 30 |
 | GOP | 30 (IDR 1回/秒) |

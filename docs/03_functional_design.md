@@ -62,7 +62,8 @@ graph TD
 |-----------|-----|
 | エンコーダ | hb_mm_mc API（D-Robotics VPU ハードウェア） |
 | コーデック | H.265 (MEDIA_CODEC_ID_H265) |
-| デフォルトビットレート | 昼600 kbps、夜750 kbps |
+| デフォルトビットレート | 600kbps |
+| ハードリミット | 700kbps |
 | GOP | intra_period = fps (30フレーム = 1秒) |
 | VIOパイプライン | hbn_vflow API (VIN→ISP→VSE) |
 
@@ -324,7 +325,7 @@ graph TD
 | H.265エンコード | ハードウェア（hb_mm_mc） |
 | ストリーミング遅延 | WebRTC: 低遅延 |
 | 夜カメラROI推論 | 2 ROI + motion/focus crop 統合（固定fps値は環境依存） |
-| ビットレート | 昼600 kbps、夜750 kbps（目標値） |
+| ビットレート | 600kbps default / 700kbps hard limit |
 
 ---
 
