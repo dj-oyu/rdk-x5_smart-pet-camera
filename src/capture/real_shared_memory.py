@@ -6,6 +6,7 @@ Matches shared_memory.h structure layout.
 """
 
 import ctypes
+import fcntl
 import mmap
 import os
 import time
@@ -24,6 +25,8 @@ from ctypes import (
     c_void_p,
     addressof,
 )
+from contextlib import contextmanager
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Optional
 
@@ -241,6 +244,22 @@ class ZeroCopySharedMemory:
             hb_mem_buf_data=bytes(f.hb_mem_buf_data),
             version=f.version,
         )
+
+    @contextmanager
+    def locked_roi_frame(self) -> Iterator[Optional[ZeroCopyFrame]]:
+        """Hold the capture writer's ROI slot until the caller finishes copying."""
+        if self.fd is None:
+            yield None
+            return
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+            return
+        try:
+            yield self.get_frame()
+        finally:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
 
     def wait_for_frame(self, timeout_sec: float = 0.1) -> bool:
         if not self.mmap_obj or librt is None:

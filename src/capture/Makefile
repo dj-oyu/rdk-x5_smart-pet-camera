@@ -31,6 +31,7 @@ DAEMON_ARGS ?= -C 0 -P 1
 
 TEST_SWITCHER_BINARY := $(BUILD_DIR)/test_camera_switcher
 TEST_ROTLOG_BINARY   := $(BUILD_DIR)/test_rotating_log
+TEST_TCP_RELAY_BINARY := $(BUILD_DIR)/test_tcp_relay
 
 .PHONY: all clean run run-daemon cleanup kill-processes help jpeg-encoder-lib format check-format lint test
 
@@ -69,11 +70,16 @@ $(TEST_SWITCHER_BINARY): test_camera_switcher.c camera_switcher.c logger.c camer
 $(TEST_ROTLOG_BINARY): test_rotating_log.c rotating_log.c logger.c rotating_log.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ test_rotating_log.c rotating_log.c logger.c -lpthread
 
-test: $(TEST_SWITCHER_BINARY) $(TEST_ROTLOG_BINARY)
+$(TEST_TCP_RELAY_BINARY): test_tcp_relay.c tcp_relay.c tcp_relay.h logger.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ test_tcp_relay.c logger.c -lpthread
+
+test: $(TEST_SWITCHER_BINARY) $(TEST_ROTLOG_BINARY) $(TEST_TCP_RELAY_BINARY)
 	@echo "[Test] Running camera_switcher unit tests..."
 	@$(TEST_SWITCHER_BINARY)
 	@echo "[Test] Running rotating_log unit tests..."
 	@$(TEST_ROTLOG_BINARY)
+	@echo "[Test] Running tcp_relay unit tests..."
+	@$(TEST_TCP_RELAY_BINARY)
 
 %.o: %.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<

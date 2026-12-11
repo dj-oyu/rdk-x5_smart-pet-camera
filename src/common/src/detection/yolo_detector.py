@@ -13,6 +13,8 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 import logging
+import math
+import time
 
 if TYPE_CHECKING:
     from hb_mem_bindings import HbMemGraphicBuffer
@@ -319,11 +321,8 @@ class YoloDetector:
         # CLAHE前処理設定 (nightカメラのIR映像用、daemon側でclahe_enabledを制御)
         self.clahe_enabled = clahe_enabled
         self.clahe_frequency = clahe_frequency
-        self._clahe_frame_counter = 0
         self.clahe = cv2.createCLAHE(clipLimit=clahe_clip_limit, tileGridSize=(8, 8))
-        # CLAHE Y-plane cache: stores enhanced Y plane to reuse across frames/ROIs.
-        # Key: (width, height), Value: enhanced Y plane (uint8 2D array).
-        self._clahe_y_cache: dict[tuple[int, int], np.ndarray] = {}
+        self._clahe_phases: dict[tuple[int, int, str], int] = {}
 
         # Preprocessor (set by detector daemon — HWPreprocessor for real HW)
         self.preprocessor: Optional[Preprocessor] = None
@@ -353,9 +352,6 @@ class YoloDetector:
         self.weights_static = np.array([i for i in range(reg)]).astype(np.float32)[
             np.newaxis, np.newaxis, :
         ]
-
-        # 信頼度閾値の生値
-        self.conf_thres_raw = -np.log(1 / self.score_threshold - 1)
 
         # Grid anchors（前計算して保持）
         self.grids = []
@@ -416,9 +412,31 @@ class YoloDetector:
         self._lb_y_dst: np.ndarray | None = None     # Yデータコピー先のview
         self._lb_uv_dst: np.ndarray | None = None    # UVデータコピー先のview
 
+    @staticmethod
+    def _threshold_pair(value: float) -> tuple[float, float]:
+        if not 0 <= value <= 1:
+            raise ValueError("score_threshold must be between 0 and 1")
+        if value == 0:
+            return value, -math.inf
+        if value == 1:
+            return value, math.inf
+        return value, math.log(value) - math.log1p(-value)
+
+    @property
+    def score_threshold(self) -> float:
+        return self._thresholds[0]
+
+    @score_threshold.setter
+    def score_threshold(self, value: float) -> None:
+        self._thresholds = self._threshold_pair(value)
+
+    @property
+    def conf_thres_raw(self) -> float:
+        return self._thresholds[1]
+
     def clear_clahe_cache(self) -> None:
-        """Clear the CLAHE Y-plane cache (called on camera switch)."""
-        self._clahe_y_cache.clear()
+        """Restart the enhancement cadence when the active camera changes."""
+        self._clahe_phases.clear()
 
     def _download_default_model(self) -> None:
         """デフォルトモデル（YOLOv13n）をダウンロード"""
@@ -648,61 +666,25 @@ class YoloDetector:
         Returns:
             検出結果のリスト (座標は元画像座標系)
         """
-        import time
-
         start_total = time.perf_counter()
         self._total_calls += 1
 
         # 1. ROIクロップ → CLAHE（crop後に適用で処理量削減）
         start_prep = time.perf_counter()
 
-        self._clahe_frame_counter += 1
-        cache_key = (width, height)
-        cache_exists = cache_key in self._clahe_y_cache
-        update_clahe = self.clahe_enabled and (
-            self._clahe_frame_counter % self.clahe_frequency == 0
-            or not cache_exists  # cold start: populate cache on first frame
-        )
-        use_clahe_cache = self.clahe_enabled and not update_clahe and cache_exists
-
-        # NV12データをnumpy配列に変換（read-only、cropが新バッファを作る）
         nv12_array = np.frombuffer(nv12_data, dtype=np.uint8)
-
-        # ROIクロップ + CLAHE (キャッシュ対応)
-        # フルフレームCLAHEキャッシュ: 1280x720のY planeにCLAHEを適用してキャッシュ。
-        # 各ROIクロップ時はキャッシュから切り出すことで、全ROIにCLAHEを適用しつつ
-        # medianBlur+CLAHEのコストをN回に1回に抑える。
         if roi_w == self.input_w and roi_h == self.input_h:
-            if update_clahe:
-                # フルフレームCLAHE実行 + キャッシュ更新
-                start_clahe = time.perf_counter()
-                y_size = width * height
-                y_plane = nv12_array[:y_size].reshape(height, width)
-                y_plane = cv2.medianBlur(y_plane, 3)
-                y_enhanced = self.clahe.apply(y_plane)
-                self._clahe_y_cache[(width, height)] = y_enhanced
-                clahe_time = (time.perf_counter() - start_clahe) * 1000
-                self._brightness_stats["clahe_time_total_ms"] += clahe_time
-                self._brightness_stats["frames_clahe_applied"] += 1
-
-            if update_clahe or use_clahe_cache:
-                # キャッシュ済みY planeからROIクロップ + UV=128
-                cached_y = self._clahe_y_cache[(width, height)]
-                y_roi = cached_y[roi_y:roi_y + roi_h, roi_x:roi_x + roi_w].copy()
-                y_roi_flat = y_roi.flatten()
-                uv_size = roi_w * (roi_h // 2)
-                cropped = np.empty(roi_w * roi_h + uv_size, dtype=np.uint8)
-                cropped[:roi_w * roi_h] = y_roi_flat
-                cropped[roi_w * roi_h:] = 128  # UV=128
+            if self.clahe_enabled:
+                y = nv12_array[:width * height].reshape(height, width)
+                y_roi = y[roi_y:roi_y + roi_h, roi_x:roi_x + roi_w]
+                input_tensor = self._prepare_ir_nv12(y_roi, f"crop:{roi_x},{roi_y}")
             else:
-                # CLAHEなし — 通常のROIクロップ
                 assert self.preprocessor is not None
-                cropped = self.preprocessor.crop_roi(
+                input_tensor = self.preprocessor.crop_roi(
                     nv12_array, width, height, roi_x, roi_y, roi_w, roi_h
                 )
                 self._brightness_stats["frames_clahe_skipped"] += 1
-
-            input_tensor = cropped
+                self._brightness_stats["last_clahe_applied"] = False
             scale = (1.0, 1.0)
             shift = (0.0, 0.0)
         else:
@@ -776,56 +758,21 @@ class YoloDetector:
         Returns:
             検出結果のリスト
         """
-        import time
-
         start_total = time.perf_counter()
         self._total_calls += 1
 
         # 1. 前処理（CLAHE適用 + サイズ調整）
         start_prep = time.perf_counter()
 
-        self._clahe_frame_counter += 1
-        # Use clahe_cache_key to distinguish VSE ROI images that share the
-        # same (width, height).  Without this, ROI 0's cached Y plane would
-        # be reused for ROI 1, causing ghost/mirror detections.
-        cache_key = (width, height, clahe_cache_key)
-        cache_exists = cache_key in self._clahe_y_cache
-        update_clahe = self.clahe_enabled and (
-            self._clahe_frame_counter % self.clahe_frequency == 0
-            or not cache_exists
-        )
-        use_clahe_cache = self.clahe_enabled and not update_clahe and cache_exists
-
-        # NV12データをnumpy配列に変換
-        # CLAHE適用時のみコピー（元データを変更するため）
-        # CLAHE不要時はゼロコピーで高速化
-        if update_clahe or use_clahe_cache:
-            nv12_array = np.frombuffer(nv12_data, dtype=np.uint8).copy()
-        else:
-            nv12_array = np.frombuffer(nv12_data, dtype=np.uint8)
-
-        # CLAHE適用 (nightカメラ時のみ、daemon側でclahe_enabledを制御)
-        clahe_applied = False
+        nv12_array = np.frombuffer(nv12_data, dtype=np.uint8)
         if brightness_avg >= 0:
             self._brightness_stats["last_brightness_avg"] = brightness_avg
-        if update_clahe:
-            start_clahe = time.perf_counter()
-            nv12_array = self._apply_clahe_nv12(nv12_array, width, height, update_cache=True)
-            clahe_time = (time.perf_counter() - start_clahe) * 1000
-            self._brightness_stats["clahe_time_total_ms"] += clahe_time
-            self._brightness_stats["frames_clahe_applied"] += 1
-            clahe_applied = True
-        elif use_clahe_cache:
-            start_clahe = time.perf_counter()
-            nv12_array = self._apply_clahe_nv12(nv12_array, width, height, update_cache=False)
-            clahe_time = (time.perf_counter() - start_clahe) * 1000
-            self._brightness_stats["clahe_time_total_ms"] += clahe_time
-            self._brightness_stats["frames_clahe_applied"] += 1
-            clahe_applied = True
+        if self.clahe_enabled:
+            y = nv12_array[:width * height].reshape(height, width)
+            nv12_array = self._prepare_ir_nv12(y, clahe_cache_key)
         else:
             self._brightness_stats["frames_clahe_skipped"] += 1
-
-        self._brightness_stats["last_clahe_applied"] = clahe_applied
+            self._brightness_stats["last_clahe_applied"] = False
 
         # CLAHE統計を100フレームごとにDEBUGレベルで出力
         total_clahe_frames = (
@@ -909,15 +856,14 @@ class YoloDetector:
         nv12_data: bytes | memoryview,
         width: int,
         height: int,
+        *,
+        score_threshold: float | None = None,
     ) -> list[Detection]:
         """Read-only detection: BPU inference + postprocess only.
 
-        No side effects — does not modify CLAHE cache, frame counters,
-        statistics, or any instance state. Safe to call from interrupt
-        context (e.g., HTTP /detect endpoint) while the main SHM loop
-        is running.
-
-        Input must be 640x640 NV12 (pre-letterboxed by caller).
+        The optional threshold applies only to this image. This path bypasses
+        live preprocessing, frame counters and timing statistics. The caller
+        must letterbox the input to the model dimensions.
         """
         nv12_array = np.frombuffer(nv12_data, dtype=np.uint8)
 
@@ -930,63 +876,28 @@ class YoloDetector:
             return []  # caller must letterbox to 640x640
 
         outputs = self._forward(input_tensor)
-        return self._postprocess(outputs, scale, shift, original_shape)
+        return self._postprocess(outputs, scale, shift, original_shape, score_threshold)
 
-    def _apply_clahe_nv12(
-        self, nv12_array: np.ndarray, width: int, height: int,
-        update_cache: bool = True,
-    ) -> np.ndarray:
-        """
-        NV12のY平面にデノイズ+CLAHE適用 + UV平面を128固定(無彩色化)
-
-        CLAHEは局所的なコントラスト改善を行い、低照度画像の視認性を向上させる。
-        IR カメラの紫色かぶり(UV異常値)を除去するため、UV平面を128に固定して
-        擬似グレースケール化する。
-
-        update_cache=True時: medianBlur+CLAHEを実行し、結果をキャッシュに保存。
-        update_cache=False時: キャッシュから前回のCLAHE結果Y planeを適用。
-
-        Args:
-            nv12_array: NV12データ (Y + UV)
-            width: 画像幅
-            height: 画像高さ
-            update_cache: Trueならフル計算+キャッシュ更新、Falseならキャッシュ利用
-
-        Returns:
-            CLAHE適用後のNV12データ
-        """
-        y_size = width * height
-        cache_key = (width, height)
-
-        if update_cache:
-            # Y平面を抽出して2D配列に変換
-            y_plane = nv12_array[:y_size].reshape(height, width)
-
-            # IRノイズ除去 → CLAHE
-            # kernel 3: 1.84ms vs kernel 5: 13.06ms (7x高速化、検出品質差なし)
-            y_plane = cv2.medianBlur(y_plane, 3)
-            y_enhanced = self.clahe.apply(y_plane)
-
-            # キャッシュに保存
-            self._clahe_y_cache[cache_key] = y_enhanced
-
-            # 結果を元の配列に書き戻す
-            nv12_array[:y_size] = y_enhanced.flatten()
-        elif cache_key in self._clahe_y_cache:
-            # キャッシュから適用 (medianBlur+CLAHEスキップ)
-            nv12_array[:y_size] = self._clahe_y_cache[cache_key].flatten()
+    def _prepare_ir_nv12(self, y: np.ndarray, roi: str) -> np.ndarray:
+        """Use current luminance every frame and neutral chroma for IR input."""
+        height, width = y.shape
+        key = (width, height, roi)
+        phase = self._clahe_phases.get(key, 0)
+        self._clahe_phases[key] = (phase + 1) % max(1, self.clahe_frequency)
+        apply_clahe = phase == 0
+        nv12 = np.empty(y.size * 3 // 2, dtype=np.uint8)
+        dest = nv12[:y.size].reshape(y.shape)
+        if apply_clahe:
+            start = time.perf_counter()
+            self.clahe.apply(cv2.medianBlur(y, 3), dest)
+            self._brightness_stats["clahe_time_total_ms"] += (time.perf_counter() - start) * 1000
+            self._brightness_stats["frames_clahe_applied"] += 1
         else:
-            # キャッシュなし — フル計算にフォールバック
-            y_plane = nv12_array[:y_size].reshape(height, width)
-            y_plane = cv2.medianBlur(y_plane, 3)
-            y_enhanced = self.clahe.apply(y_plane)
-            self._clahe_y_cache[cache_key] = y_enhanced
-            nv12_array[:y_size] = y_enhanced.flatten()
-
-        # UV平面を128(無彩色)に固定 — IRカメラの紫色かぶりを除去
-        nv12_array[y_size:] = 128
-
-        return nv12_array
+            dest[:] = y
+            self._brightness_stats["frames_clahe_skipped"] += 1
+        self._brightness_stats["last_clahe_applied"] = apply_clahe
+        nv12[y.size:] = 128
+        return nv12
 
     def _init_letterbox_buf(
         self, width: int, height: int, pad_top: int, pad_bottom: int
@@ -1084,6 +995,7 @@ class YoloDetector:
         scale: tuple[float, float],
         shift: tuple[float, float],
         original_shape: tuple[int, int],
+        score_threshold: float | None = None,
     ) -> list[Detection]:
         """
         後処理: モデルタイプに応じて分岐
@@ -1097,10 +1009,11 @@ class YoloDetector:
         Returns:
             検出結果のリスト
         """
+        thresholds = self._thresholds if score_threshold is None else self._threshold_pair(score_threshold)
         if self.model_type == "yolo26":
-            return self._postprocess_yolo26(outputs, scale, shift, original_shape)
+            return self._postprocess_yolo26(outputs, scale, shift, original_shape, thresholds)
         else:
-            return self._postprocess_legacy(outputs, scale, shift, original_shape)
+            return self._postprocess_legacy(outputs, scale, shift, original_shape, thresholds)
 
     def _postprocess_legacy(
         self,
@@ -1108,6 +1021,7 @@ class YoloDetector:
         scale: tuple[float, float],
         shift: tuple[float, float],
         original_shape: tuple[int, int],
+        thresholds: tuple[float, float],
     ) -> list[Detection]:
         """
         従来モデル (v8/v11/v13) 用の後処理
@@ -1125,6 +1039,7 @@ class YoloDetector:
         Returns:
             検出結果のリスト
         """
+        score_threshold, raw_threshold = thresholds
         y_scale, x_scale = scale
         y_shift, x_shift = shift
         orig_h, orig_w = original_shape
@@ -1160,13 +1075,13 @@ class YoloDetector:
             max_scores = cls[:, _TARGET_CLASS_COLS[0]].copy()
             for col in _TARGET_CLASS_COLS[1:]:
                 np.maximum(max_scores, cls[:, col], out=max_scores)
-            bbox_selected = np.flatnonzero(max_scores >= self.conf_thres_raw)
+            bbox_selected = np.flatnonzero(max_scores >= raw_threshold)
 
             # Log stride info only once (first call)
             if not self._postprocess_debug_logged:
                 logger.debug(
                     f"  stride={stride}: {len(bbox_selected)}/{len(max_scores)} candidates "
-                    f"(threshold={self.conf_thres_raw:.2f}, score_thres={self.score_threshold:.2f})"
+                    f"(threshold={raw_threshold:.2f}, score_thres={score_threshold:.2f})"
                 )
 
             if len(bbox_selected) == 0:
@@ -1209,7 +1124,7 @@ class YoloDetector:
 
         indices = cv2.dnn.NMSBoxes(
             xywh, scores,
-            self.score_threshold, self.nms_threshold,
+            score_threshold, self.nms_threshold,
         )
 
         if len(indices) == 0:
@@ -1252,6 +1167,7 @@ class YoloDetector:
         scale: tuple[float, float],
         shift: tuple[float, float],
         original_shape: tuple[int, int],
+        thresholds: tuple[float, float],
     ) -> list[Detection]:
         """
         YOLO26専用後処理 (Anchor-Free, Direct XYXY)
@@ -1274,6 +1190,7 @@ class YoloDetector:
         Returns:
             検出結果のリスト
         """
+        score_threshold, raw_threshold = thresholds
         y_scale, x_scale = scale
         y_shift, x_shift = shift
         orig_h, orig_w = original_shape
@@ -1300,7 +1217,7 @@ class YoloDetector:
             max_scores = cls_data[:, _TARGET_CLASS_COLS[0]].copy()
             for col in _TARGET_CLASS_COLS[1:]:
                 np.maximum(max_scores, cls_data[:, col], out=max_scores)
-            mask = max_scores >= self.conf_thres_raw
+            mask = max_scores >= raw_threshold
 
             # Log stride info only once (first call)
             if not self._postprocess_debug_logged:
@@ -1347,7 +1264,7 @@ class YoloDetector:
 
         indices = cv2.dnn.NMSBoxes(
             xywh_offset, all_dets[:, 4],
-            self.score_threshold, self.nms_threshold,
+            score_threshold, self.nms_threshold,
         )
 
         if len(indices) == 0:

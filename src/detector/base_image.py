@@ -67,7 +67,7 @@ class BaseImageTracker:
         self._snapshot: dict[str, np.ndarray] = {}
         self._valid: dict[str, bool] = {}
         self._init_count: dict[str, int] = {}
-        self._snapshot_timer: int = 0
+        self._snapshot_timer: dict[str, int] = {}
         self._last_brightness: float = -1.0
 
     # ------------------------------------------------------------------ query
@@ -99,8 +99,8 @@ class BaseImageTracker:
         if not self.is_valid(rkey):
             self._warm_up(rkey, y_denoised, y_f32, base_quiet_frames)
         else:
-            self._refresh_snapshot(rkey, y_f32)
             self._blend_stable_snapshot(rkey, y_denoised)
+            self._refresh_snapshot(rkey, y_f32)
 
     def _warm_up(
         self, rkey: str, y_denoised: np.ndarray, y_f32: np.ndarray, base_quiet_frames: int
@@ -118,15 +118,15 @@ class BaseImageTracker:
         if self._init_count.get(rkey, 0) >= self.init_frames:
             self._valid[rkey] = True
             self._snapshot[rkey] = y_f32.copy()
-            self._snapshot_timer = 0
+            self._snapshot_timer[rkey] = 0
             if self._logger is not None:
                 self._logger.info(f"Base image ready for {rkey}")
 
     def _refresh_snapshot(self, rkey: str, y_f32: np.ndarray) -> None:
-        self._snapshot_timer += 1
-        if self._snapshot_timer >= self.snapshot_interval:
+        self._snapshot_timer[rkey] += 1
+        if self._snapshot_timer[rkey] >= self.snapshot_interval:
             self._snapshot[rkey] = y_f32.copy()
-            self._snapshot_timer = 0
+            self._snapshot_timer[rkey] = 0
 
     def _blend_stable_snapshot(self, rkey: str, y_denoised: np.ndarray) -> None:
         """Absorb the snapshot into the base, but only if the scene settled.
@@ -163,7 +163,7 @@ class BaseImageTracker:
             self._valid.clear()
             self._init_count.clear()
             self._snapshot.clear()
-            self._snapshot_timer = 0
+            self._snapshot_timer.clear()
             if self._logger is not None:
                 self._logger.info("Base images cleared (brightness change)")
         self._last_brightness = brightness
@@ -182,6 +182,7 @@ class BaseImageTracker:
         """
         self._base.pop(rkey, None)
         self._snapshot.pop(rkey, None)
+        self._snapshot_timer.pop(rkey, None)
         self._valid.pop(rkey, None)
         self._init_count.pop(rkey, None)
         if self._logger is not None:
@@ -193,5 +194,5 @@ class BaseImageTracker:
         self._valid.clear()
         self._init_count.clear()
         self._snapshot.clear()
-        self._snapshot_timer = 0
+        self._snapshot_timer.clear()
         self._last_brightness = -1.0

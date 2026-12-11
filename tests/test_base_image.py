@@ -138,10 +138,6 @@ def test_moving_object_is_not_absorbed_into_the_base():
     compared against a snapshot taken up to `snapshot_interval` frames ago, so
     anything that moved in between shows up as instability and blocks the blend.
 
-    That dependency is worth stating explicitly, because it is not obvious from
-    the code: with `snapshot_interval=1` the snapshot is refreshed from the very
-    frame it is then compared against, every frame trivially looks "stable", and
-    a moving object *is* absorbed. The production interval is 300 frames (~10s).
     """
     tracker = make(snapshot_interval=100, snapshot_blend_alpha=0.5)
     still = frame(60)
@@ -220,3 +216,15 @@ def test_reset_clears_everything_including_brightness_history():
     # A reset forgets the last brightness, so the next reading cannot trip a
     # reset on its own.
     assert tracker.note_brightness(255.0) is False
+
+def test_refresh_waits_for_an_independent_observation_for_each_roi():
+    tracker = make(init_frames=1, snapshot_interval=2)
+    for key in ("roi0", "roi1"):
+        tracker.update(key, frame(60), base_quiet_frames=999)
+    for _ in range(2):
+        for key in ("roi0", "roi1"):
+            tracker.update(key, frame(90), base_quiet_frames=999)
+            assert np.all(tracker.base_u8(key) == 60)
+    for key in ("roi0", "roi1"):
+        tracker.update(key, frame(90), base_quiet_frames=999)
+        assert np.all(tracker.base_u8(key) == 75)
