@@ -36,23 +36,25 @@ export function EventDetail({ event, petNames, onClose, onUpdated, initialPanel 
   }
 
   async function handleSave() {
+    const values = { pet_id: store.formPetId.value, behavior: store.formBehavior.value, status: store.formStatus.value };
     const patch: Record<string, unknown> = {};
-    if (store.formPetId.value !== event.pet_id && store.formPetId.value) patch.pet_id = store.formPetId.value;
-    if (store.formBehavior.value !== event.behavior && store.formBehavior.value) patch.behavior = store.formBehavior.value;
-    const newIsValid = store.formStatus.value === "valid" ? true : store.formStatus.value === "invalid" ? false : null;
-    const oldIsValid = event.status === "valid" ? true : event.status === "invalid" ? false : null;
+    if (values.pet_id !== store.savedMetadata.pet_id && values.pet_id) patch.pet_id = values.pet_id;
+    if (values.behavior !== store.savedMetadata.behavior && values.behavior) patch.behavior = values.behavior;
+    const newIsValid = values.status === "valid" ? true : values.status === "invalid" ? false : null;
+    const oldIsValid = store.savedMetadata.status === "valid" ? true : store.savedMetadata.status === "invalid" ? false : null;
     if (newIsValid !== oldIsValid && newIsValid !== null) patch.is_valid = newIsValid;
     if (Object.keys(patch).length > 0) {
       await updatePhotoFields(event.source_filename, patch);
+      Object.assign(store.savedMetadata, values);
       onUpdated?.();
     }
     store.editing.value = false;
   }
 
   function handleCancel() {
-    store.formPetId.value = event.pet_id;
-    store.formStatus.value = event.status;
-    store.formBehavior.value = event.behavior;
+    store.formPetId.value = store.savedMetadata.pet_id;
+    store.formStatus.value = store.savedMetadata.status;
+    store.formBehavior.value = store.savedMetadata.behavior;
     store.editing.value = false;
   }
 

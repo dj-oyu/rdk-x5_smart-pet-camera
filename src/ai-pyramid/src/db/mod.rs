@@ -1278,6 +1278,57 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_labels_are_not_inherited_or_used_as_photo_identities() {
+        for label in ["both", "false_positive"] {
+            let store = setup();
+            let ts = dt(2026, 10, 29, 12, 0, 0);
+            let detection = |level, pet: Option<&str>| DetectionInput {
+                panel_index: Some(0),
+                bbox_x: 10,
+                bbox_y: 10,
+                bbox_w: 20,
+                bbox_h: 20,
+                yolo_class: Some("cat".into()),
+                pet_class: pet.map(str::to_string),
+                confidence: Some(0.9),
+                detected_at: "2026-10-29T12:00:00".into(),
+                color_metrics: None,
+                det_level: level,
+                model: None,
+            };
+            let id = store
+                .ingest_with_detections(
+                    "evaluation.jpg",
+                    ts,
+                    Some("mike"),
+                    &[detection(1, Some("mike"))],
+                )
+                .unwrap();
+            let det_id = store.get_detections(id).unwrap()[0].id;
+            store.update_detection_override(det_id, label).unwrap();
+            assert_ne!(
+                store
+                    .get_by_filename("evaluation.jpg")
+                    .unwrap()
+                    .unwrap()
+                    .pet_id
+                    .as_deref(),
+                Some(label)
+            );
+            store
+                .ingest_with_detections("evaluation.jpg", ts, None, &[detection(2, None)])
+                .unwrap();
+            let detections = store.get_detections(id).unwrap();
+            assert!(
+                detections
+                    .iter()
+                    .filter(|d| d.det_level == 2)
+                    .all(|d| d.pet_class.is_none())
+            );
+        }
+    }
+
+    #[test]
     fn detection_override_updates_photo_pet_id_by_majority() {
         let store = setup();
         let ts = dt(2026, 3, 21, 10, 0, 0);

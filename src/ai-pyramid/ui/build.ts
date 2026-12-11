@@ -13,6 +13,16 @@ const result = await Bun.build({
   outdir: distDir,
   target: "browser",
   format: "iife",
+  // Signals may resolve through another workspace's node_modules. All hooks
+  // and the renderer must share this UI's Preact instance.
+  plugins: [{
+    name: "single-preact",
+    setup(build) {
+      build.onResolve({ filter: /^preact(?:\/.*)?$/ }, ({ path }) => ({
+        path: Bun.resolveSync(path, import.meta.dir),
+      }));
+    },
+  }],
   minify: false,
   sourcemap: "none"
 });

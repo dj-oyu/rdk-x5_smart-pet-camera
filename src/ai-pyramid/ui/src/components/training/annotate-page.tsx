@@ -1,5 +1,6 @@
 import { useSignal, useComputed } from "@preact/signals";
 import { useEffect } from "preact/hooks";
+import { MotionSummary } from "./motion-summary";
 import {
   syncFrames,
   fetchFrames,
@@ -15,7 +16,6 @@ import {
 import { AnnotateCanvas } from "./annotate-canvas";
 import { BgModelPanel, CleanupModal } from "./training-dialogs";
 import { TrainingFrameCard } from "./training-frame-card";
-import { MotionSummary } from "./motion-summary";
 
 type StatusFilter = "all" | "pending" | "approved" | "rejected";
 
@@ -32,12 +32,21 @@ export function AnnotatePage() {
   const showCleanup = useSignal(false);
   const showBgPanel = useSignal(false);
   const limit = 20;
+  const matchesFilter = (frame: TrainingFrame) => filter.value === "all" || frame.status === filter.value;
+  const fetchPage = async (requestedOffset: number) => {
+    const status = filter.peek() === "all" ? undefined : filter.peek();
+    let page = await fetchFrames(status, limit, requestedOffset);
+    const validOffset = requestedOffset > 0 && requestedOffset >= page.total
+      ? Math.max(0, Math.floor((page.total - 1) / limit) * limit) : requestedOffset;
+    if (validOffset !== requestedOffset) page = await fetchFrames(status, limit, validOffset);
+    return { ...page, offset: validOffset };
+  };
 
   const loadFrames = async () => {
     loading.value = true;
     try {
-      const statusParam = filter.value === "all" ? undefined : filter.value;
-      const data = await fetchFrames(statusParam, limit, offset.value);
+      const data = await fetchPage(offset.peek());
+      offset.value = data.offset;
       frames.value = data.frames;
       total.value = data.total;
     } finally {
@@ -90,8 +99,16 @@ export function AnnotatePage() {
   const handleStatusChange = async (frame: TrainingFrame, status: "approved" | "rejected") => {
     try {
       await updateFrameStatus(frame.id, status);
+      const previous = frames.value.find(f => f.id === frame.id) ?? frame;
+      const next = { ...previous, status };
+      total.value += Number(matchesFilter(next)) - Number(matchesFilter(previous));
       frames.value = frames.value.map((f) => (f.id === frame.id ? { ...f, status } : f));
-      loadStats();
+      if (selectedFrame.value?.id === frame.id) {
+        selectedFrame.value = { ...selectedFrame.value, status };
+      } else {
+        await loadFrames();
+      }
+      await loadStats();
     } catch (e) {
       alert(`Failed: ${e}`);
     }
@@ -115,6 +132,7 @@ export function AnnotatePage() {
   };
 
   const handleAnnotateDone = () => {
+    offset.value = Math.floor(offset.value / limit) * limit;
     selectedFrame.value = null;
     loadFrames();
     loadStats();
@@ -128,15 +146,21 @@ export function AnnotatePage() {
   const loadPageAndSelect = async (newOffset: number, pickLast: boolean) => {
     navigating.value = true;
     try {
-      const statusParam = filter.value === "all" ? undefined : filter.value;
-      const data = await fetchFrames(statusParam, limit, newOffset);
-      offset.value = newOffset;
+      const currentId = selectedFrame.peek()?.id;
+      const currentIndex = frames.peek().findIndex(f => f.id === currentId);
+      const currentPosition = offset.peek() + frames.peek().slice(0, Math.max(0, currentIndex)).filter(matchesFilter).length;
+      const data = await fetchPage(newOffset);
+      offset.value = data.offset;
       frames.value = data.frames;
       total.value = data.total;
       if (data.frames.length > 0) {
+        const previousId = selectedFrame.peek()?.id;
+        const candidates = data.frames.filter((f, i) => f.id !== previousId && (!pickLast || data.offset + i < currentPosition));
         selectedFrame.value = pickLast
-          ? data.frames[data.frames.length - 1]
-          : data.frames[0];
+          ? candidates.at(-1) ?? data.frames.at(-1)!
+          : candidates[0] ?? data.frames[0];
+      } else {
+        selectedFrame.value = null;
       }
     } finally {
       navigating.value = false;
@@ -145,33 +169,36 @@ export function AnnotatePage() {
 
   const handleAnnotateNext = async () => {
     const idx = frames.value.findIndex((f) => f.id === selectedFrame.value?.id);
-    if (idx < frames.value.length - 1) {
-      selectedFrame.value = frames.value[idx + 1];
-    } else if (offset.value + limit < total.value) {
-      await loadPageAndSelect(offset.value + limit, false);
+    const next = frames.value.slice(idx + 1).find(matchesFilter);
+    if (next) {
+      selectedFrame.value = next;
+    } else if (offset.value + frames.value.filter(matchesFilter).length < total.value) {
+      await loadPageAndSelect(offset.value + frames.value.filter(matchesFilter).length, false);
     }
   };
 
   const handleAnnotatePrev = async () => {
     const idx = frames.value.findIndex((f) => f.id === selectedFrame.value?.id);
-    if (idx > 0) {
-      selectedFrame.value = frames.value[idx - 1];
+    const previous = frames.value.slice(0, Math.max(0, idx)).filter(matchesFilter).at(-1);
+    if (previous) {
+      selectedFrame.value = previous;
     } else if (offset.value > 0) {
-      await loadPageAndSelect(offset.value - limit, true);
+      await loadPageAndSelect(Math.max(0, offset.value - limit), true);
     }
   };
 
   const selectedFrameIdx = useComputed(() =>
     frames.value.findIndex((f) => f.id === selectedFrame.value?.id),
   );
-  const frameIndex = useComputed(() => offset.value + selectedFrameIdx.value + 1);
+  const frameIndex = useComputed(() => selectedFrame.value && matchesFilter(selectedFrame.value)
+    ? offset.value + frames.value.slice(0, selectedFrameIdx.value).filter(matchesFilter).length + 1 : undefined);
   const hasNext = useComputed(
     () =>
-      selectedFrameIdx.value < frames.value.length - 1 ||
-      offset.value + limit < total.value,
+      frames.value.slice(selectedFrameIdx.value + 1).some(matchesFilter) ||
+      offset.value + frames.value.filter(matchesFilter).length < total.value,
   );
   const hasPrev = useComputed(
-    () => selectedFrameIdx.value > 0 || offset.value > 0,
+    () => frames.value.slice(0, Math.max(0, selectedFrameIdx.value)).some(matchesFilter) || offset.value > 0,
   );
 
   const pageCount = useComputed(() => Math.ceil(total.value / limit));
@@ -228,7 +255,6 @@ export function AnnotatePage() {
         </button>
       </header>
 
-      <p>フレームを開いて猫を1匹ずつ囲み、三毛・茶トラを指定して保存します。猫がいない場合は枠なしのまま「確認済み」にします。枠を保存してから確認済みにすると集計対象になります。</p>
       <MotionSummary />
 
       {stats.value && (
