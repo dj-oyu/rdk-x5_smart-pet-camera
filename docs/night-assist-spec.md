@@ -29,7 +29,7 @@ graph TB
         SSESRV["SSE endpoint<br/>:8082/api/night-assist<br/>/detections/stream"]
     end
     ENC -->|"camera_id==1"| RELAY
-    RELAY -->|"H.265 Annex B<br/>TCP (目標1 Mbps)"| FFMPEG
+    RELAY -->|"H.265 Annex B<br/>TCP (目標750 kbps)"| FFMPEG
     FFMPEG --> AYOLO
     AYOLO --> SSESRV
     SSESRV -->|"SSE"| SSECLI
@@ -61,7 +61,7 @@ graph TB
 | 項目 | 値 |
 |------|---|
 | フォーマット | H.265 Annex B (start code delimited NAL units) |
-| ビットレート | 目標1 Mbps (CBR) |
+| ビットレート | 目標750 kbps (CBR) |
 | 解像度 | 1280x720 |
 | FPS | 30 |
 | GOP | 30 (IDR 1回/秒) |

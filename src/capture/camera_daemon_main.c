@@ -21,7 +21,7 @@
 
 #define DEFAULT_FPS           30
 #define DEFAULT_DAY_BITRATE   600000
-#define DEFAULT_NIGHT_BITRATE 1000000
+#define DEFAULT_NIGHT_BITRATE 750000
 #define DEFAULT_OUTPUT_WIDTH  1280
 #define DEFAULT_OUTPUT_HEIGHT 720
 
@@ -218,7 +218,7 @@ static parse_result_t parse_options(int argc, char* argv[], daemon_config_t* cfg
             printf("Usage: %s [-W width] [-H height] [-f fps] [-b bitrate] [-C camera] [-v]\n",
                    argv[0]);
             printf("  -b BPS Override the H.265 bitrate for both cameras (defaults: day 0.6 Mbps, "
-                   "night 1 Mbps)\n");
+                   "night 0.75 Mbps)\n");
             printf("  -C N   Single camera mode (0=day, 1=night). Default: dual mode\n");
             printf("  --day-night-threshold V  Switch signal below V goes NIGHT (default 40)\n");
             printf("  --night-day-threshold V  Switch signal above V goes DAY (default 80)\n");

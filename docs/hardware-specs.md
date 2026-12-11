@@ -288,7 +288,7 @@ p->force_qp_B = 30;  // B-frame QP
 // H.265 CBR encoder setup
 ctx->video_enc_params.rc_params.mode = MC_AV_RC_MODE_H265CBR;
 mc_h265_cbr_params_t *p = &ctx->video_enc_params.rc_params.h265_cbr_params;
-p->bit_rate = 1000;          // kbps (夜カメラのデフォルト目標値)
+p->bit_rate = 750;           // kbps (夜カメラのデフォルト目標値)
 p->ctu_level_rc_enalbe = 1;  // H.265固有: CTU-level RC
 // 他のパラメータはH.264 CBRと同構造
 ```
