@@ -379,7 +379,7 @@ timeout 60 curl -N -H "Accept: text/event-stream" \
 ss -i dst <ai-pyramid> dport = 9265
 ```
 
-**期待値**: ~75 KB/s (600 kbps)
+**比較基準**: 夜カメラの目標値10 Mbpsは約1.25 MB/s。実効帯域はエンコード出力とTCPの計測値を照合する。
 
 ---
 
@@ -407,4 +407,4 @@ ss -i dst <ai-pyramid> dport = 9265
 
 - [ ] E2E レイテンシ < 35ms
 - [ ] キーフレーム処理 ~1fps
-- [ ] 帯域 ~75 KB/s (600 kbps)
+- [ ] 夜間のTCP実効帯域を測定し、H.265の実測出力と照合

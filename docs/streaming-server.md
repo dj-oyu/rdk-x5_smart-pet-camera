@@ -24,7 +24,7 @@ H.265 passthrough（デコードなし）、録画、Prometheus メトリクス�
 graph TD
     subgraph cam["Camera Daemon (C)"]
         vio["hbn_vflow API"]
-        enc["H.265 HW Encoder<br/>(hb_mm_mc, 600kbps)"]
+        enc["H.265 HW Encoder<br/>(hb_mm_mc, 昼4 Mbps / 夜10 Mbps)"]
         vio --> enc
     end
 

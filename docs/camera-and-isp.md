@@ -342,7 +342,7 @@ encoder->video_enc_params.pix_fmt = MC_PIXEL_FORMAT_NV12;
 
 // 3. H.265 CBRレート制御
 encoder->video_enc_params.rc_params.mode = MC_AV_RC_MODE_H265CBR;
-encoder->video_enc_params.rc_params.h265_cbr_params.bit_rate = bitrate;
+encoder->video_enc_params.rc_params.h265_cbr_params.bit_rate = bitrate_kbps;
 encoder->video_enc_params.rc_params.h265_cbr_params.frame_rate = fps;
 encoder->video_enc_params.rc_params.h265_cbr_params.intra_period = fps;  // GOP = fps
 
@@ -377,16 +377,9 @@ hbn_vflow_bind_vnode(ctx->vflow_fd, ...);
 hbn_vflow_start(ctx->vflow_fd);
 ```
 
-### ビットレート制限
+### ビットレート設定
 
-**D-Robotics X5のH.265 HWエンコーダーには700 kbps (700000 bps) のハード制限がある。**
-
-```c
-#define DEFAULT_BITRATE  600000  // 600 kbps (安全マージン含む)
-```
-
-- 100~700 kbps: 動作確認済み
-- 750 kbps以上: エラー
+1280×720・30 fpsのH.265 CBRは、昼カメラで4 Mbps、夜カメラで10 Mbpsを目標値とする。夜間は高感度ノイズによる画質劣化を抑えるため、ビットレートを高めに設定する。既存の `-b` / `--bitrate` は両カメラに共通の目標値をbpsで指定する。SDKの `h265_cbr_params.bit_rate` にはkbpsで渡す。
 
 ### H.265キーフレーム判定
 

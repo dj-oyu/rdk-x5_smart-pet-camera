@@ -21,7 +21,7 @@ graph TD
         end
 
         subgraph capture["Capture Layer (C)"]
-            daemon["camera_daemon_drobotics<br/>Single process, multi-thread<br/>- Pipeline thread x2 (DAY/NIGHT)<br/>- Switcher thread (brightness polling)<br/>- hbn_vflow → YUV capture<br/>- hb_mm_mc → H.265 encode<br/>- 600kbps / GOP=fps<br/>- コミック自動キャプチャ"]
+            daemon["camera_daemon_drobotics<br/>Single process, multi-thread<br/>- Pipeline thread x2 (DAY/NIGHT)<br/>- Switcher thread (brightness polling)<br/>- hbn_vflow → YUV capture<br/>- hb_mm_mc → H.265 encode<br/>- 4 Mbps DAY / 10 Mbps NIGHT / GOP=fps<br/>- コミック自動キャプチャ"]
         end
 
         subgraph detect["Detection Layer (Python)"]
@@ -144,7 +144,7 @@ graph TD
     detector["YOLO Detector (Python)<br/>BPU INT8, 8.9ms"]
     detshm["/pet_camera_detections"]
     comic["Go web_monitor ComicCapture<br/>5秒連続検出 + 4コマ生成"]
-    encoder["hb_mm_mc H.265 encode<br/>(600kbps, GOP=fps)"]
+    encoder["hb_mm_mc H.265 encode<br/>(4 Mbps DAY / 10 Mbps NIGHT, GOP=fps)"]
     h265zc["/pet_camera_h265_zc<br/>(zero-copy)"]
     mjpegzc["/pet_camera_mjpeg_zc"]
     goserver["Go Streaming Server<br/>(pion/webrtc v4)"]

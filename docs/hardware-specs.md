@@ -263,7 +263,7 @@ GPUの6.75 GFLOPSでは最新のオブジェクト検出は不可能。AI推論�
 - QP35: H.265はH.264比 **-23.7%** サイズ削減
 - 低ビットレート（高QP）ほどH.265の優位性が大きい
 
-**注意**: H.264/H.265ともに **ビットレート上限は700kbps** (ドライバレベルのハードリミット)。CBRで700kbps超を設定するとエラー: `Invalid h26x bit rate. Should be [0, 700000]`。
+H.265 CBRのSDK設定値 `h265_cbr_params.bit_rate` の単位はkbps。ドライバーのエラー `Invalid h26x bit rate. Should be [0, 700000]` に出る数値は、その設定値の範囲を示す。
 
 テストコード:
 
@@ -288,7 +288,7 @@ p->force_qp_B = 30;  // B-frame QP
 // H.265 CBR encoder setup
 ctx->video_enc_params.rc_params.mode = MC_AV_RC_MODE_H265CBR;
 mc_h265_cbr_params_t *p = &ctx->video_enc_params.rc_params.h265_cbr_params;
-p->bit_rate = 600000;        // 上限700000
+p->bit_rate = 10000;         // kbps (夜カメラのデフォルト目標値)
 p->ctu_level_rc_enalbe = 1;  // H.265固有: CTU-level RC
 // 他のパラメータはH.264 CBRと同構造
 ```

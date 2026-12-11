@@ -60,7 +60,7 @@
 - **FR-07-01**: WebRTCによるリアルタイム映像ストリーミング [実装済] - 遅延 <100ms
 - **FR-07-02**: MJPEGフォールバックストリーミング [実装済]
 - **FR-07-03**: Preact Web UIによるビューア [実装済]
-- [制約事項] H.265ビットレート上限: 700kbps（hb_mm_mc制約）
+- H.265 CBRの既定の目標値は昼4 Mbps、夜10 Mbps
 
 ## 非機能要件
 
@@ -102,7 +102,7 @@
 - **HW-06**: GPU: Vivante GC8000L - 6.75 GFLOPS [制約事項] OpenCL zero-copy用途のみ実用的
 
 ### ハードウェア制約事項
-- [制約事項] H.265エンコードビットレート上限: 700kbps（hb_mm_mc制約）
+- H.265 CBRのSDK設定値はkbpsで指定する
 - [制約事項] BPUはシングルコアのみ使用可能
 - [制約事項] ISPランタイムAPI制限: AWB/3DNR/2DNRのみ動作。Gamma/WDR/CPROCはランタイム変更不可
 - [制約事項] AWBはISP起動後30フレーム経過後に適用が必要
@@ -171,7 +171,7 @@
 
 ### C-01: ハードウェア制約
 - BPUはシングルコア（10 TOPS INT8）のみ。マルチモデル同時推論は不可
-- H.265ビットレート上限700kbps（hb_mm_mc制約）
+- H.265 CBRのSDK設定値はkbpsで指定する
 - ISPランタイムAPI制限（AWB/3DNR/2DNRのみ、Gamma/WDR/CPROC不可）
 - AWBはISP起動30フレーム後に適用必須
 - 夜間IR カメラはAWB MANUALモード必須

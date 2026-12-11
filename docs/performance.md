@@ -208,7 +208,7 @@ H.264ソフトウェアエンコードからH.265ハードウェアエンコー�
 | DTLS/ICE/RTCP管理 | pion Go runtime | 一部 |
 
 **エンコーダー設定** (`src/capture/encoder_lowlevel.c`):
-- コーデック: H.265 CBR、ビットレート: 600 kbps（デフォルト）
+- コーデック: H.265 CBR、ビットレート: 昼4 Mbps、夜10 Mbps（目標値）
 - キーフレーム間隔: 30f（1秒）、QP範囲: 8-50
 
 ### streaming-server の内訳実測（2026-04-16、pprof 15秒、WebRTC 2クライアント）

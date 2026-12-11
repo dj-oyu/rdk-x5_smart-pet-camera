@@ -20,7 +20,8 @@
 #include <sys/mman.h>
 
 #define DEFAULT_FPS           30
-#define DEFAULT_BITRATE       600000
+#define DEFAULT_DAY_BITRATE   4000000
+#define DEFAULT_NIGHT_BITRATE 10000000
 #define DEFAULT_OUTPUT_WIDTH  1280
 #define DEFAULT_OUTPUT_HEIGHT 720
 
@@ -120,7 +121,7 @@ typedef struct {
     int output_width;
     int output_height;
     int fps;
-    int bitrate;
+    int bitrate_override;
     int single_camera;
     int max_queue_age_ms;
     log_level_t log_level;
@@ -188,9 +189,17 @@ static parse_result_t parse_options(int argc, char* argv[], daemon_config_t* cfg
         case 'f':
             cfg->fps = atoi(optarg);
             break;
-        case 'b':
-            cfg->bitrate = atoi(optarg);
+        case 'b': {
+            char* end;
+            errno = 0;
+            const long bitrate = strtol(optarg, &end, 10);
+            if (errno != 0 || end == optarg || *end != '\0' || bitrate <= 0 || bitrate > INT_MAX) {
+                fprintf(stderr, "--bitrate must be a positive integer in bps\n");
+                return PARSE_INVALID;
+            }
+            cfg->bitrate_override = (int)bitrate;
             break;
+        }
         case 'C': {
             char* end;
             const long camera = strtol(optarg, &end, 10);
@@ -208,6 +217,8 @@ static parse_result_t parse_options(int argc, char* argv[], daemon_config_t* cfg
         case 'h':
             printf("Usage: %s [-W width] [-H height] [-f fps] [-b bitrate] [-C camera] [-v]\n",
                    argv[0]);
+            printf("  -b BPS Override the H.265 bitrate for both cameras (defaults: day 4 Mbps, "
+                   "night 10 Mbps)\n");
             printf("  -C N   Single camera mode (0=day, 1=night). Default: dual mode\n");
             printf("  --day-night-threshold V  Switch signal below V goes NIGHT (default 40)\n");
             printf("  --night-day-threshold V  Switch signal above V goes DAY (default 80)\n");
@@ -248,8 +259,13 @@ static int run_daemon(const daemon_config_t* cfg) {
 
     for (int cam = first; cam < end; cam++) {
         camera_pipeline_t* pipeline = &g_pipelines[cam];
+        // High-gain noise needs more bitrate to preserve detail on the night camera.
+        int bitrate = cam == CAMERA_MODE_NIGHT ? DEFAULT_NIGHT_BITRATE : DEFAULT_DAY_BITRATE;
+        if (cfg->bitrate_override > 0) {
+            bitrate = cfg->bitrate_override;
+        }
         int ret = pipeline_create(pipeline, cam, 1920, 1080, cfg->output_width, cfg->output_height,
-                                  cfg->fps, cfg->bitrate, &g_active_camera);
+                                  cfg->fps, bitrate, &g_active_camera);
         if (ret != 0) {
             LOG_ERROR("Main", "Failed to create pipeline for camera %d: %d", cam, ret);
             goto cleanup;
@@ -329,7 +345,6 @@ int main(int argc, char* argv[]) {
         .output_width = DEFAULT_OUTPUT_WIDTH,
         .output_height = DEFAULT_OUTPUT_HEIGHT,
         .fps = DEFAULT_FPS,
-        .bitrate = DEFAULT_BITRATE,
         .single_camera = DUAL_CAMERA,
         .log_level = LOG_LEVEL_INFO,
         // Gain-normalized luminance. June 2026 probe data: darkness <15, usable daylight >90.
