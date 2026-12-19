@@ -18,7 +18,7 @@ import queue
 import threading
 import types
 import urllib.request
-from typing import Any, Iterator, NamedTuple
+from typing import Any, Iterator, Mapping, NamedTuple
 from pathlib import Path
 
 import cv2
@@ -214,6 +214,18 @@ _AI_CLASS_MAP: dict[str, DetectionClass] = {
     "food_bowl": DetectionClass.FOOD_BOWL,
     "chair": DetectionClass.CHAIR,
 }
+
+
+def night_assist_url(env: Mapping[str, str]) -> str | None:
+    """Return the AI Pyramid URL only when night assist is explicitly enabled.
+
+    Subscribing makes AI Pyramid pull the night H.265 stream and rerun YOLO on
+    it. PET_ALBUM_HOST alone must not start that: comic sync needs it as well.
+    """
+    host = env.get("PET_ALBUM_HOST", "")
+    if not host or env.get("PET_CAMERA_NIGHT_ASSIST") != "1":
+        return None
+    return f"https://{host}:{env.get('PET_ALBUM_PORT', '8082')}"
 
 
 class NightAssistMerger:
@@ -494,7 +506,7 @@ class YoloDetectorDaemon:
         )
         self._feeding_last_motion_bboxes: list[DetDict] = []  # bboxes at save time
 
-        # Night-assist merger (auto-enabled via PET_ALBUM_HOST env var, None if disabled)
+        # Night-assist merger (None unless PET_CAMERA_NIGHT_ASSIST=1)
         self.night_assist_merger: NightAssistMerger | None = None
 
     def _select_zone(self, bbox: "DetBbox") -> int:
@@ -1977,13 +1989,12 @@ def main() -> int:
         daemon.roi_enabled = False
         logger.info("ROI mode disabled via --no-roi flag")
 
-    # Night-assist merger: auto-enable from PET_ALBUM_HOST / PET_ALBUM_PORT env vars
-    pet_album_host = os.environ.get("PET_ALBUM_HOST", "")
-    if pet_album_host:
-        pet_album_port = os.environ.get("PET_ALBUM_PORT", "8082")
-        ai_pyramid_url = f"https://{pet_album_host}:{pet_album_port}"
+    ai_pyramid_url = night_assist_url(os.environ)
+    if ai_pyramid_url:
         daemon.night_assist_merger = NightAssistMerger(ai_pyramid_url)
         logger.info(f"Night-assist merger enabled: {ai_pyramid_url}")
+    else:
+        logger.info("Night-assist merger disabled (set PET_CAMERA_NIGHT_ASSIST=1 to enable)")
 
     try:
         daemon.setup()
