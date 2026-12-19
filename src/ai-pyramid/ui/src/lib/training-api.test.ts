@@ -47,7 +47,7 @@ beforeEach(() => {
   globalThis.fetch = mock((input: RequestInfo | URL, init?: RequestInit) => {
     calls.push({ input, init });
     return Promise.resolve(response);
-  }) as typeof fetch;
+  }) as unknown as typeof fetch;
 });
 
 afterAll(() => {
@@ -83,8 +83,8 @@ describe("training API read contracts", () => {
 
   test("fetchFrame returns the frame and annotation payload unchanged", async () => {
     const payload = {
-      frame: { id: 42, filename: "frame.jpg" },
-      annotations: [{ id: 3, class_label: "cat" }],
+      frame: { id: 42, filename: "frame.webp", width: 640, height: 480, captured_at: null, status: "pending" as const, source: "rdk-x5", annotation_count: 1, created_at: "2026-01-01", is_bg_ref: false, bg_score: null },
+      annotations: [{ id: 3, frame_id: 42, class_label: "cat", x_center: 0.5, y_center: 0.5, width: 0.2, height: 0.2, created_at: "2026-01-01" }],
     };
     response = jsonResponse(payload);
 
@@ -216,5 +216,20 @@ describe("training API failure contracts", () => {
 
     response = new Response("background model missing", { status: 409 });
     await expect(scorePendingFrames()).rejects.toThrow("background model missing");
+  });
+});
+
+describe("motion metadata contract", () => {
+  test("distinguishes a measured zero from missing or malformed metadata", async () => {
+    const {fetchMotion} = await import('./training-api');
+    response = jsonResponse({motion_bboxes: []});
+    await expect(fetchMotion(42)).resolves.toEqual([]);
+    expect(calls[0].input).toBe('/api/training/frames/42/motion');
+    response = jsonResponse({});
+    await expect(fetchMotion(42)).rejects.toThrow('形式が不正');
+    response = jsonResponse({motion_bboxes: [{x:0,y:0,w:-1,h:1}]});
+    await expect(fetchMotion(42)).rejects.toThrow('形式が不正');
+    response = jsonResponse({}, 502);
+    await expect(fetchMotion(42)).rejects.toThrow('502');
   });
 });

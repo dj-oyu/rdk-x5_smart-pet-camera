@@ -9,7 +9,6 @@ import {
   type AnnotationInput,
   type MotionBox,
 } from "../../lib/training-api";
-import { evaluateFrame } from "./motion-evaluation";
 import {
   annotationToBBox,
   bboxToInput,
@@ -19,6 +18,7 @@ import {
   withBoxClass,
   withoutBox,
 } from "./annotation-model";
+import { evaluateFrame } from "./motion-evaluation";
 import { AnnotationSidebar } from "./annotation-sidebar";
 import { AnnotationToolbar } from "./annotation-toolbar";
 
@@ -53,20 +53,23 @@ export function AnnotateCanvas({
   const dirty = useSignal(false);
   const imgLoaded = useSignal(false);
   const canvasSize = useSignal({ w: 0, h: 0 });
+  const annotationsLoaded = useSignal(false);
+  const annotationError = useSignal("");
   const motionBoxes = useSignal<MotionBox[] | null>(null);
   const motionError = useSignal("");
   const showMotion = useSignal(true);
-  const threshold = useSignal(10);
   const forceDraw = useSignal(false);
-  const annotationsLoaded = useSignal(false);
-  const annotationError = useSignal("");
+  const threshold = useSignal(10);
 
   // Load existing annotations — frame.id is a prop (not a signal), runs once
   useSignalEffect(() => {
+    let active = true;
     fetchFrame(frame.id).then((data) => {
+      if (!active) return;
       bboxes.value = data.annotations.map(annotationToBBox);
       annotationsLoaded.value = true;
-    }).catch(() => { annotationError.value = "アノテーションを読み込めません。再表示してください。"; });
+    }).catch(() => { if (active) annotationError.value = "アノテーションを読み込めません。再表示してください。"; });
+    return () => { active = false; };
   });
 
   useSignalEffect(() => {
@@ -83,7 +86,9 @@ export function AnnotateCanvas({
       imgRef.current = img;
       imgLoaded.value = true;
     };
+    img.onerror = () => { annotationError.value = "画像を読み込めません。再表示してください。"; };
     img.src = frameImageUrl(frame.id);
+    return () => { img.onload = null; img.onerror = null; };
   });
 
   const getCanvasScale = () => {
@@ -125,11 +130,11 @@ export function AnnotateCanvas({
     ctx.drawImage(img, ox, oy, img.width * sx, img.height * sx);
 
     if (showMotion.value && motionBoxes.value) {
-      ctx.strokeStyle = "#00e5ff"; ctx.lineWidth = 2; ctx.setLineDash([7, 4]);
+      ctx.strokeStyle = "#00cfff";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
       for (const box of motionBoxes.value) {
-        const tl = normToCanvas(box.x / frame.width, box.y / frame.height);
-        const br = normToCanvas((box.x + box.w) / frame.width, (box.y + box.h) / frame.height);
-        ctx.strokeRect(tl.cx, tl.cy, br.cx - tl.cx, br.cy - tl.cy);
+        ctx.strokeRect(ox + box.x * sx, oy + box.y * sx, box.w * sx, box.h * sx);
       }
       ctx.setLineDash([]);
     }
@@ -171,7 +176,7 @@ export function AnnotateCanvas({
   };
 
   const handleMouseDown = (e: PointerEvent) => {
-    if (!annotationsLoaded.value || !imgLoaded.value) return;
+    if (!annotationsLoaded.value || !imgLoaded.value || saving.value) return;
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
     const x = (e.clientX - rect.left) * (canvas.width / rect.width);
@@ -193,9 +198,9 @@ export function AnnotateCanvas({
     }
 
     // Start drawing new bbox
+    forceDraw.value = false;
     selectedIdx.value = null;
     drawing.value = true;
-    forceDraw.value = false;
     canvas.setPointerCapture(e.pointerId);
     drawStart.value = { x, y };
     drawEnd.value = { x, y };
@@ -246,6 +251,7 @@ export function AnnotateCanvas({
   };
 
   const handleDelete = () => {
+    if (saving.value) return;
     if (selectedIdx.value === null) return;
     bboxes.value = withoutBox(bboxes.value, selectedIdx.value);
     selectedIdx.value = null;
@@ -253,6 +259,7 @@ export function AnnotateCanvas({
   };
 
   const handleClassChange = (cls: string) => {
+    if (saving.value) return;
     if (selectedIdx.value !== null) {
       bboxes.value = withBoxClass(bboxes.value, selectedIdx.value, cls);
       dirty.value = true;
@@ -261,11 +268,13 @@ export function AnnotateCanvas({
   };
 
   const handleSave = async () => {
+    if (!annotationsLoaded.value || !imgLoaded.value || saving.value || drawing.value || !dirty.value) return;
     saving.value = true;
+    const submitted = bboxes.value;
     try {
-      const inputs: AnnotationInput[] = bboxes.value.map(bboxToInput);
+      const inputs: AnnotationInput[] = submitted.map(bboxToInput);
       await saveAnnotations(frame.id, inputs);
-      dirty.value = false;
+      dirty.value = bboxes.peek() !== submitted;
     } catch (e) {
       alert(`Save failed: ${e}`);
     } finally {
@@ -275,7 +284,8 @@ export function AnnotateCanvas({
 
   const handleKeyDown = (e: KeyboardEvent) => {
     const target = e.target as HTMLElement | null;
-    if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) && e.key !== "Escape") return;
+    if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable) && e.key !== "Escape") return;
+    if (saving.value) return;
     if (e.key === "Delete" || e.key === "Backspace") {
       handleDelete();
     } else if (e.key === "Escape") {
@@ -339,20 +349,24 @@ export function AnnotateCanvas({
         selected={selectedIdx.value !== null}
         boxCount={bboxes.value.length}
         dirty={dirty.value}
-        saving={saving.value}
+        saving={saving.value || !annotationsLoaded.value || !imgLoaded.value}
         navigating={navigating}
         frameIndex={frameIndex}
         frameTotal={frameTotal}
-        onDone={() => { if (!dirty.value || confirm("未保存の変更を破棄しますか？")) onDone(); }}
-        onPrev={onPrev && (() => { if (!dirty.value || confirm("未保存の変更を破棄しますか？")) onPrev(); })}
-        onNext={onNext && (() => { if (!dirty.value || confirm("未保存の変更を破棄しますか？")) onNext(); })}
+        onDone={() => { if (!saving.value && (!dirty.value || confirm("未保存の変更を破棄しますか？"))) onDone(); }}
+        onPrev={onPrev && (() => { if (!saving.value && (!dirty.value || confirm("未保存の変更を破棄しますか？"))) onPrev(); })}
+        onNext={onNext && (() => { if (!saving.value && (!dirty.value || confirm("未保存の変更を破棄しますか？"))) onNext(); })}
         onClassChange={handleClassChange}
         onDelete={handleDelete}
         onSave={handleSave}
-        onStatusChange={(f, status) => { if (!annotationsLoaded.value) { alert("正解の枠を読み込めていません。"); return; } if (dirty.value) { alert("先に枠を保存してください。"); return; } onStatusChange(f, status); }}
+        onStatusChange={(selected, status) => {
+          if (!annotationsLoaded.value || !imgLoaded.value || saving.value) return;
+          if (dirty.value) { alert("先に枠を保存してください。"); return; }
+          onStatusChange(selected, status);
+        }}
       />
       <div class="motion-frame-info">
-        <button type="button" class={forceDraw.value ? "active" : ""} onClick={() => { forceDraw.value = !forceDraw.value; if (forceDraw.value) selectedIdx.value = null; }}>別の猫の枠を描く{forceDraw.value ? "（オン）" : ""}</button>{" "}
+        <button type="button" disabled={saving.value} class={forceDraw.value ? "active" : ""} onClick={() => { forceDraw.value = !forceDraw.value; if (forceDraw.value) selectedIdx.value = null; }}>別の猫の枠を描く{forceDraw.value ? "（オン）" : ""}</button>{" "}
         <label><input type="checkbox" checked={showMotion.value} onChange={e => { showMotion.value = e.currentTarget.checked; }} /> 動き枠を表示（水色の点線）</label>{" "}
         <label>一致とみなす猫枠の被覆率 <input type="number" min="1" max="100" value={threshold.value} onInput={e => { threshold.value = Math.max(1, Math.min(100, Number(e.currentTarget.value) || 1)); }} /> %</label>
         {motionError.value ? <span role="alert"> {motionError.value}</span> : motionBoxes.value === null ? <span> 動き情報を取得中…</span> : (() => {
@@ -376,6 +390,7 @@ export function AnnotateCanvas({
         selectedIndex={selectedIdx.value}
         onSelect={(index) => (selectedIdx.value = index)}
         onDelete={(index) => {
+          if (saving.value || !annotationsLoaded.value) return;
           bboxes.value = withoutBox(bboxes.value, index);
           if (selectedIdx.value === index) selectedIdx.value = null;
           dirty.value = true;

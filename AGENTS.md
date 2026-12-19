@@ -4,7 +4,6 @@
 - **Package**: `uv` exclusively (`uv add`, `uv sync`, `uv run`)
 - **Verify**: Implement → `uv run scripts/profile_shm.py` → judge JSON metrics
 - **Mock**: `uv run src/mock/main.py` for testing without hardware
-- **Search**: `gemini_search` skill for external docs
 
 ## Project Structure
 | Directory | Lang | Role |

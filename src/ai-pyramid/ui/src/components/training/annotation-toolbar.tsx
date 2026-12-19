@@ -58,8 +58,8 @@ export function AnnotationToolbar({
       <span class="bbox-count">{boxCount} boxes</span>
       <button class="btn-save" onClick={onSave} disabled={saving || !dirty}>{saving ? "保存中..." : "枠を保存"}</button>
       <div class="status-btns">
-        <button class={`btn-approve ${frame.status === "approved" ? "active" : ""}`} onClick={() => onStatusChange(frame, "approved")}>確認済み（評価対象）</button>
-        <button class={`btn-reject ${frame.status === "rejected" ? "active" : ""}`} onClick={() => onStatusChange(frame, "rejected")}>対象外</button>
+        <button disabled={saving} class={`btn-approve ${frame.status === "approved" ? "active" : ""}`} onClick={() => onStatusChange(frame, "approved")}>確認済み（評価対象）</button>
+        <button disabled={saving} class={`btn-reject ${frame.status === "rejected" ? "active" : ""}`} onClick={() => onStatusChange(frame, "rejected")}>対象外</button>
       </div>
     </div>
   );

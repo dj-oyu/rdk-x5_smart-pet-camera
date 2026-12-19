@@ -288,6 +288,17 @@ sidecarはどちらも拡張子を除いた同じstemの`.json`である。previ
 filenameのgeometryをffmpegへ渡す。dataset export時のlabelも`<stem>.txt`とし、
 `.webp.txt`や`.nv12.txt`にはしない。
 
+### UI の回帰検証
+
+UI の確認は `ui/` で `bun test`・`bun run build`・`bunx tsc --noEmit`、
+リポジトリルートで `uv run scripts/check_album_ui.py` を実行する。
+ブラウザーチェックは Playwright の Chromium が必要で、API をすべて模擬する。
+埋め込み描画、注釈の取得前・取得失敗後・保存中の操作、メタデータの再保存、
+承認後の状態・ページ境界を本番データや有料 API に触れずに確認する。
+
+ビルドでは Preact 本体と hooks の解決先を同じ `ui/node_modules` に統一する。
+別 workspace の依存を介して Preact が二重に含まれると初期描画で失敗する。
+
 ### API Client (api.ts)
 
 | Function | Endpoint |
