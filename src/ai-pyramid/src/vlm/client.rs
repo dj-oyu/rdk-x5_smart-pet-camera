@@ -1,6 +1,9 @@
 use super::VlmConfig;
 use super::observations::{Observation, select_observations};
-use super::parser::{VlmResponse, parse_vlm_response, strip_arabic, strip_think};
+use super::parser::{
+    VlmResponse, extract_json_object, normalize_behavior, parse_cat_presence, parse_vlm_response,
+    strip_arabic, strip_think,
+};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
@@ -36,6 +39,13 @@ const DAY_SUMMARY_SYSTEM: &str = "あなたはペットカメラの観察記録�
 const DAY_SUMMARY_USER_SUFFIX: &str = "上記の観察のみに基づき、日本語で 2 文だけ要約してください。";
 
 const DAY_SUMMARY_OBS_LIMIT: usize = 25;
+const CAT_PRESENCE_PROMPT: &str = "This image is a four-panel sequence from a pet camera. \
+Is a real domestic cat visibly present in at least one of the four panels? \
+Inspect every panel. Reply only YES or NO.";
+const MINICPM_CAPTION_PROMPT: &str = "Inspect all four panels. Return one JSON object with \
+two keys: caption, one factual English sentence about the scene, and behavior, one of \
+eating, drinking, sleeping, playing, resting, moving, grooming, or other. \
+If no cat is visible, use other. Example: {\"caption\":\"A cat sits beside a bowl.\",\"behavior\":\"resting\"}.";
 
 pub struct VlmClient {
     config: VlmConfig,
@@ -85,6 +95,12 @@ struct ChoiceMessage {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct CaptionDetails {
+    caption: String,
+    behavior: String,
+}
+
 /// Resize a JPEG to target dimensions and return a data URL with base64 encoding.
 /// Writes directly into a pre-allocated String to minimize copies.
 fn encode_resized_jpeg(path: &Path, w: u32, h: u32) -> Result<String, String> {
@@ -94,14 +110,15 @@ fn encode_resized_jpeg(path: &Path, w: u32, h: u32) -> Result<String, String> {
     resized
         .write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
         .map_err(|e| format!("jpeg encode: {e}"))?;
-    let jpeg_bytes = jpeg_buf.into_inner();
+    Ok(jpeg_data_url(jpeg_buf.get_ref()))
+}
 
-    // Build data URL in one allocation
-    let b64_len = jpeg_bytes.len().div_ceil(3) * 4;
+fn jpeg_data_url(jpeg: &[u8]) -> String {
+    let b64_len = jpeg.len().div_ceil(3) * 4;
     let mut url = String::with_capacity("data:image/jpeg;base64,".len() + b64_len);
     url.push_str("data:image/jpeg;base64,");
-    base64::engine::general_purpose::STANDARD.encode_string(&jpeg_bytes, &mut url);
-    Ok(url)
+    base64::engine::general_purpose::STANDARD.encode_string(jpeg, &mut url);
+    url
 }
 
 impl VlmClient {
@@ -114,6 +131,9 @@ impl VlmClient {
     }
 
     pub async fn analyze(&self, jpeg_path: &Path) -> Result<VlmResponse, String> {
+        if self.config.model.contains("MiniCPM-V-4.6") {
+            return self.analyze_minicpm(jpeg_path).await;
+        }
         // VLM vision encoder uses 384×384 — resize before encoding to save memory & bandwidth.
         // Comic images are 848×496 (~100-300KB) → 384×384 JPEG (~15-30KB).
         let data_url = encode_resized_jpeg(jpeg_path, 384, 384)?;
@@ -143,12 +163,66 @@ impl VlmClient {
             temperature: 0.1,
         };
 
+        let content = self.request_caption(&request).await?;
+        parse_vlm_response(&strip_arabic(&content))
+    }
+
+    async fn analyze_minicpm(&self, jpeg_path: &Path) -> Result<VlmResponse, String> {
+        // Let axllm resize once for the model's native encoder.
+        let jpeg = std::fs::read(jpeg_path)
+            .map_err(|e| format!("image read {}: {e}", jpeg_path.display()))?;
+        let data_url = jpeg_data_url(&jpeg);
+        let request = |prompt: &str, max_tokens| ChatRequest {
+            model: self.config.model.clone(),
+            messages: vec![Message {
+                role: "user".into(),
+                content: vec![
+                    ContentPart::Text {
+                        text: prompt.into(),
+                    },
+                    ContentPart::ImageUrl {
+                        image_url: ImageUrlData {
+                            url: data_url.clone(),
+                        },
+                    },
+                ],
+            }],
+            max_tokens,
+            temperature: 0.0,
+        };
+        let answer = self
+            .request_caption(&request(CAT_PRESENCE_PROMPT, 96))
+            .await?;
+        let is_valid = parse_cat_presence(&answer)
+            .ok_or_else(|| "MiniCPM did not return a clear cat presence decision".to_string())?;
+
+        let details = self
+            .request_caption(&request(MINICPM_CAPTION_PROMPT, 128))
+            .await?;
+        let details = strip_arabic(&strip_think(&details));
+        let json = extract_json_object(&details)
+            .ok_or_else(|| "MiniCPM did not return caption JSON".to_string())?;
+        let details: CaptionDetails =
+            serde_json::from_str(json).map_err(|e| format!("MiniCPM caption JSON: {e}"))?;
+        let behavior = if is_valid {
+            normalize_behavior(&details.behavior)
+        } else {
+            "other"
+        };
+        Ok(VlmResponse {
+            is_valid,
+            caption: details.caption,
+            behavior: behavior.into(),
+        })
+    }
+
+    async fn request_caption(&self, request: &ChatRequest) -> Result<String, String> {
         let url = format!("{}/v1/chat/completions", self.config.base_url);
 
         // Single retry for transient errors (known ax-llm NoneType issue)
         let mut last_err = String::new();
         for attempt in 0..2 {
-            match self.http.post(&url).json(&request).send().await {
+            match self.http.post(&url).json(request).send().await {
                 Ok(resp) => {
                     if !resp.status().is_success() {
                         let status = resp.status();
@@ -167,10 +241,10 @@ impl VlmClient {
                     let content = chat_resp
                         .choices
                         .first()
-                        .map(|c| c.message.content.as_str())
+                        .map(|c| c.message.content.clone())
                         .unwrap_or("");
 
-                    return parse_vlm_response(&strip_arabic(content));
+                    return Ok(content);
                 }
                 Err(e) => {
                     last_err = format!("VLM request failed: {e}");
@@ -215,7 +289,13 @@ impl VlmClient {
 
         let mut user_content = Vec::new();
         if let Some(path) = photo_path
-            && let Ok(data_url) = encode_resized_jpeg(path, 384, 384)
+            && let Ok(data_url) = if self.config.model.contains("MiniCPM-V-4.6") {
+                std::fs::read(path)
+                    .map(|jpeg| jpeg_data_url(&jpeg))
+                    .map_err(|err| err.to_string())
+            } else {
+                encode_resized_jpeg(path, 384, 384)
+            }
         {
             user_content.push(ContentPart::ImageUrl {
                 image_url: ImageUrlData { url: data_url },

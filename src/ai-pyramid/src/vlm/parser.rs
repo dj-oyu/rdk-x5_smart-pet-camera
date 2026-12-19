@@ -43,7 +43,7 @@ pub fn parse_vlm_response(raw: &str) -> Result<VlmResponse, String> {
     serde_json::from_str(&fixed).map_err(|error| format!("JSON parse error: {error}, raw: {raw}"))
 }
 
-fn extract_json_object(raw: &str) -> Option<&str> {
+pub(super) fn extract_json_object(raw: &str) -> Option<&str> {
     let bytes = raw.as_bytes();
     let mut depth = 0i32;
     let mut start = None;
@@ -80,6 +80,36 @@ fn extract_json_object(raw: &str) -> Option<&str> {
         }
     }
     None
+}
+
+pub(super) fn parse_cat_presence(raw: &str) -> Option<bool> {
+    let text = strip_think(raw);
+    let lower = text.to_ascii_lowercase();
+    let answer = lower.trim_start_matches(['*', '"']);
+    let last_line = answer
+        .lines()
+        .next_back()?
+        .trim_matches([' ', '*', '.', '!', '"']);
+    if last_line == "yes" || answer.starts_with("yes,") || answer.starts_with("yes. ") {
+        Some(true)
+    } else if last_line == "no"
+        || answer.starts_with("no,")
+        || answer.starts_with("no. ")
+        || lower.contains("there is no clearly visible real domestic cat")
+        || lower.contains("there is no visible real domestic cat")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(super) fn normalize_behavior(behavior: &str) -> &str {
+    if BEHAVIOR_ENUM.contains(&behavior) {
+        behavior
+    } else {
+        "other"
+    }
 }
 
 /// Remove Arabic Unicode block characters injected by GPTQ Int4 degradation.

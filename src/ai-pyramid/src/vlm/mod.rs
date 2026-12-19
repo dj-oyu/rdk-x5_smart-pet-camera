@@ -80,6 +80,19 @@ mod tests {
     }
 
     #[test]
+    fn minicpm_presence_keeps_uncertainty_separate_from_no_cat() {
+        use super::parser::parse_cat_presence;
+
+        assert_eq!(parse_cat_presence("Yes, a cat is visible."), Some(true));
+        assert_eq!(
+            parse_cat_presence("After checking the four panels:\nNO"),
+            Some(false)
+        );
+        assert_eq!(parse_cat_presence("No idea."), None);
+        assert_eq!(parse_cat_presence(r#"{"cat":"unknown"}"#), None);
+    }
+
+    #[test]
     fn parse_with_think_wrapper() {
         let raw = "<think>\n\n</think>\n\n{\"is_valid\": true, \"caption\": \"cat eating\", \"behavior\": \"eating\"}";
         let resp = parse_vlm_response(raw).unwrap();
@@ -208,6 +221,45 @@ mod tests {
 
         assert_eq!(response.caption, "Recovered");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn minicpm_caption_cannot_override_the_separate_presence_decision() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let tmp = jpeg_fixture();
+        let expected_image = std::fs::read(tmp.path()).unwrap();
+        let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let expected_image = expected_image.clone();
+            async move {
+                use base64::Engine;
+                let content = body["messages"][0]["content"].as_array().unwrap();
+                let image = content[1]["image_url"]["url"].as_str().unwrap();
+                let jpeg = image.strip_prefix("data:image/jpeg;base64,").unwrap();
+                assert_eq!(base64::engine::general_purpose::STANDARD.decode(jpeg).unwrap(), expected_image);
+                let answer = if content[0]["text"].as_str().unwrap().contains("YES or NO") {
+                    "Yes, a cat is visible."
+                } else {
+                    r#"{"cat": false, "caption": "A cat rests on a chair.", "behavior": "resting"}"#
+                };
+                Json(json!({"choices": [{"message": {"content": answer}}]}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = VlmClient::new(VlmConfig {
+            base_url: format!("http://{addr}"),
+            model: "AXERA-TECH/MiniCPM-V-4.6-GPTQ-AX650-INT4-C256-P6K-CTX8K".into(),
+            ..Default::default()
+        });
+
+        let response = client.analyze(tmp.path()).await.unwrap();
+        assert!(response.is_valid);
+        assert_eq!(response.behavior, "resting");
     }
 
     #[tokio::test]
