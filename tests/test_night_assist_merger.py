@@ -287,3 +287,21 @@ def test_step4_empty_local_results_list_input(make_merger):
     merger = make_merger()
     result = merger.merge(motion_bboxes=[], local_yolo_results=[])
     assert result == []
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, None),
+        ({"PET_ALBUM_HOST": "album"}, None),
+        ({"PET_ALBUM_HOST": "album", "PET_CAMERA_NIGHT_ASSIST": "0"}, None),
+        ({"PET_CAMERA_NIGHT_ASSIST": "1"}, None),
+        ({"PET_ALBUM_HOST": "album", "PET_CAMERA_NIGHT_ASSIST": "1"}, "https://album:8082"),
+        (
+            {"PET_ALBUM_HOST": "album", "PET_ALBUM_PORT": "9000", "PET_CAMERA_NIGHT_ASSIST": "1"},
+            "https://album:9000",
+        ),
+    ],
+)
+def test_night_assist_requires_explicit_opt_in(env: dict[str, str], expected: str | None) -> None:
+    assert yolo_detector_daemon.night_assist_url(env) == expected

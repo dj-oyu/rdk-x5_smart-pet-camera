@@ -1,5 +1,9 @@
 # Night Assist — 夜間補助検出仕様書
 
+> **既定で無効 (2026-12-20)**: 中継の切断と再接続が約2秒周期で続いていたため停止した。
+> detector の環境変数に `PET_CAMERA_NIGHT_ASSIST=1` を設定すると有効になる (`PET_ALBUM_HOST` も必要)。
+> 無効の間、detector は SSE を購読せず、AI Pyramid は :9265 に接続しない。
+
 ai-pyramid (AX650 NPU, YOLO26l) を rdk-x5 の夜間補助検出器として活用し、
 IR映像でのcomic生成漏れを防ぐ。
 
