@@ -42,10 +42,9 @@ const DAY_SUMMARY_OBS_LIMIT: usize = 25;
 const CAT_PRESENCE_PROMPT: &str = "This image is a four-panel sequence from a pet camera. \
 Is a real domestic cat visibly present in at least one of the four panels? \
 Inspect every panel. Reply only YES or NO.";
-const MINICPM_CAPTION_PROMPT: &str = "Inspect all four panels. Return one JSON object with \
-two keys: caption, one factual English sentence about the scene, and behavior, one of \
-eating, drinking, sleeping, playing, resting, moving, grooming, or other. \
-If no cat is visible, use other. Example: {\"caption\":\"A cat sits beside a bowl.\",\"behavior\":\"resting\"}.";
+const MINICPM_CAPTION_PROMPT: &str = "Inspect all four panels. Describe what is visible in one plain \
+English sentence. On a separate line write Behavior: followed by one of eating, drinking, sleeping, \
+playing, resting, moving, grooming, or other. If no cat is visible, use other.";
 
 pub struct VlmClient {
     config: VlmConfig,
@@ -95,12 +94,6 @@ struct ChoiceMessage {
     content: String,
 }
 
-#[derive(Deserialize)]
-struct CaptionDetails {
-    caption: String,
-    behavior: String,
-}
-
 /// Resize a JPEG to target dimensions and return a data URL with base64 encoding.
 /// Writes directly into a pre-allocated String to minimize copies.
 fn encode_resized_jpeg(path: &Path, w: u32, h: u32) -> Result<String, String> {
@@ -119,6 +112,52 @@ fn jpeg_data_url(jpeg: &[u8]) -> String {
     url.push_str("data:image/jpeg;base64,");
     base64::engine::general_purpose::STANDARD.encode_string(jpeg, &mut url);
     url
+}
+
+pub(super) fn parse_minicpm_caption(raw: &str, is_valid: bool) -> Result<VlmResponse, String> {
+    let text = strip_arabic(&strip_think(raw));
+    let mut caption = Vec::new();
+    let mut behavior = "other";
+    let object = extract_json_object(&text)
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+    if let Some(details) = &object {
+        if let Some(value) = details.get("caption").and_then(|item| item.as_str()) {
+            caption.push(value.trim());
+        }
+        behavior = details
+            .get("behavior")
+            .and_then(|item| item.as_str())
+            .unwrap_or("other");
+    } else {
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with("```") {
+                continue;
+            }
+            match line.split_once(':') {
+                Some((key, value)) if key.eq_ignore_ascii_case("behavior") => {
+                    behavior = value.trim();
+                }
+                Some((key, value)) if key.eq_ignore_ascii_case("caption") => {
+                    caption.push(value.trim());
+                }
+                _ => caption.push(line),
+            }
+        }
+    }
+    let caption = caption.join(" ").trim().to_owned();
+    if caption.is_empty() {
+        return Err("MiniCPM did not return a caption".into());
+    }
+    Ok(VlmResponse {
+        is_valid,
+        caption,
+        behavior: if is_valid {
+            normalize_behavior(behavior)
+        } else {
+            "other"
+        }
+        .into(),
+    })
 }
 
 impl VlmClient {
@@ -199,21 +238,7 @@ impl VlmClient {
         let details = self
             .request_caption(&request(MINICPM_CAPTION_PROMPT, 128))
             .await?;
-        let details = strip_arabic(&strip_think(&details));
-        let json = extract_json_object(&details)
-            .ok_or_else(|| "MiniCPM did not return caption JSON".to_string())?;
-        let details: CaptionDetails =
-            serde_json::from_str(json).map_err(|e| format!("MiniCPM caption JSON: {e}"))?;
-        let behavior = if is_valid {
-            normalize_behavior(&details.behavior)
-        } else {
-            "other"
-        };
-        Ok(VlmResponse {
-            is_valid,
-            caption: details.caption,
-            behavior: behavior.into(),
-        })
+        parse_minicpm_caption(&details, is_valid)
     }
 
     async fn request_caption(&self, request: &ChatRequest) -> Result<String, String> {

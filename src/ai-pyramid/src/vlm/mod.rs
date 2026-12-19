@@ -93,6 +93,19 @@ mod tests {
     }
 
     #[test]
+    fn minicpm_accepts_a_plain_caption_with_an_optional_behavior() {
+        let result =
+            client::parse_minicpm_caption("A cat sits near a bowl.\nBehavior: resting", true)
+                .unwrap();
+        assert!(result.is_valid);
+        assert_eq!(result.caption, "A cat sits near a bowl.");
+        assert_eq!(result.behavior, "resting");
+        let result = client::parse_minicpm_caption("The room is empty.", false).unwrap();
+        assert!(!result.is_valid);
+        assert_eq!(result.behavior, "other");
+    }
+
+    #[test]
     fn parse_with_think_wrapper() {
         let raw = "<think>\n\n</think>\n\n{\"is_valid\": true, \"caption\": \"cat eating\", \"behavior\": \"eating\"}";
         let resp = parse_vlm_response(raw).unwrap();
