@@ -1,4 +1,4 @@
-import { signal, computed, effect } from "@preact/signals";
+import { signal, computed } from "@preact/signals";
 import {
   fetchDetections,
   detectNow,
@@ -119,47 +119,36 @@ export function createDetailStore(event: EventSummary, initPanel: number | null)
   // --- SSE detection events ---
   setDetectionHandlers(
     (data) => {
-      if (data.filename === event.source_filename) {
+      if (data.filename === event.source_filename && scanning.peek()) {
         smokeHits.value = [...smokeHits.value, data];
       }
     },
     (data) => {
-      if (data.filename === event.source_filename) {
-        scanning.value = false;
-        smokeHits.value = [];
-        fetchDetections(event.id).then(d => { detections.value = d; }).catch(() => {});
+      if (data.filename === event.source_filename && !scanning.peek()) {
+        fetchDetections(event.id, initSignal).then(d => { detections.value = d; }).catch(() => {});
       }
     },
   );
 
-  // --- Auto-detect after 3s if no L2 (effect tracks detLoading) ---
-  let autoScanStarted = false;
-  disposers.push(effect(() => {
-    if (detLoading.value) return; // wait for initial load
-    if (autoScanStarted) return; // An empty successful result is still a completed scan.
-    if (detections.value.some(d => d.det_level >= 2)) return; // already scanned
-    const timer = setTimeout(() => {
-      autoScanStarted = true;
-      scanning.value = true;
-      scanError.value = null;
-      smokeHits.value = [];
-      // The HTTP response is the authoritative end of the scan: on failure the
-      // server sends no detection-ready SSE, and the SSE stream may have dropped.
-      detectNow(event.source_filename)
-        .then(r => { if (!r.ok) scanError.value = r.error ?? "detection failed"; })
-        .catch(e => { scanError.value = String(e); })
-        .finally(() => {
-          if (initSignal.aborted) return;
-          if (!scanning.peek()) return; // detection-ready SSE already finished it
-          scanning.value = false;
-          smokeHits.value = [];
-          if (!scanError.peek()) {
-            fetchDetections(event.id).then(d => { detections.value = d; }).catch(() => {});
-          }
-        });
-    }, 3000);
-    return () => clearTimeout(timer);
-  }));
+  async function redetect(): Promise<void> {
+    if (initSignal.aborted || detLoading.peek() || scanning.peek()) return;
+    scanning.value = true;
+    scanError.value = null;
+    smokeHits.value = [];
+    try {
+      const result = await detectNow(event.source_filename);
+      if (initSignal.aborted) return;
+      if (!result.ok) throw new Error(result.error ?? "Detection failed");
+      detections.value = await fetchDetections(event.id, initSignal);
+    } catch (error) {
+      if (!initSignal.aborted) scanError.value = String(error);
+    } finally {
+      if (!initSignal.aborted) {
+        scanning.value = false;
+        smokeHits.value = [];
+      }
+    }
+  }
 
   // --- Upscale ---
   function upscalePanel(
@@ -273,7 +262,7 @@ export function createDetailStore(event: EventSummary, initPanel: number | null)
   }
 
   return {
-    detections, detLoading, smokeHits, scanning, scanError,
+    detections, detLoading, smokeHits, scanning, scanError, redetect,
     hoveredDetId, pinnedDetId, peekMode, activeDetId,
     viewMode, activePanel, zoomedDetId,
     upscaleState, hdLoading,

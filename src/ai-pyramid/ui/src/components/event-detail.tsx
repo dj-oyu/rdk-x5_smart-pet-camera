@@ -112,7 +112,14 @@ export function EventDetail({ event, petNames, onClose, onUpdated, initialPanel 
         <div class="detail-info">
           <div class="detail-caption-row">
             <p class="detail-caption">{event.summary ?? "No summary"}</p>
-            {store.scanning.value && <span class="detect-now-status">Scanning...</span>}
+            <button
+              type="button"
+              class="pill dl"
+              disabled={store.detLoading.value || store.scanning.value}
+              onClick={store.redetect}
+            >
+              {store.scanning.value ? "Scanning..." : "Run YOLO"}
+            </button>
             {store.scanError.value && (
               <span class="detect-now-status" title={store.scanError.value}>Detect failed</span>
             )}
