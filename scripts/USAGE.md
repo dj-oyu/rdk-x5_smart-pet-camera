@@ -90,8 +90,14 @@ detector サービスが内部で使用。直接呼ぶ場合:
 
 rdk-x5 → ai-pyramid へコミック JPEG を rsync する。systemd (`comic-sync.service`) で常駐。
 
+送信できた画像は手元の `comics/` から削除する。送れなかった画像は手元に残り、起動時と5分ごとの再送で
+古いものから30枚ずつ送る (アルバム側で1枚ごとに VLM が走るため)。アルバムに同名の画像がある場合は
+送らず、手元からも消さない。間隔と枚数は `COMIC_SYNC_SWEEP_SEC` / `COMIC_SYNC_SWEEP_BATCH` で変更できる。
+
 ```bash
-./scripts/sync-comics.sh    # 手動実行 (通常は systemd 経由)
+./scripts/sync-comics.sh                 # 手動実行 (通常は systemd 経由)
+./scripts/sync-comics.sh --sweep-once    # 未送信分を1回だけ再送して終了
+journalctl -t comic-sync -p err          # 送信失敗とその理由
 ```
 
 ### test-device.sh — テストスイート
