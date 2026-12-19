@@ -240,9 +240,10 @@ impl VlmClient {
 
                     let content = chat_resp
                         .choices
-                        .first()
-                        .map(|c| c.message.content.clone())
-                        .unwrap_or("");
+                        .into_iter()
+                        .next()
+                        .map(|choice| choice.message.content)
+                        .unwrap_or_default();
 
                     return Ok(content);
                 }
